@@ -1,5 +1,12 @@
 # Changelog
 
+# [0.2.0](https://github.com/noku-team/original-reviewer/compare/v0.1.3...v0.2.0) (2026-12-29)
+
+
+### Features
+
+* review concurrent beta pull requests across authorized repositories ([c42aa8d](https://github.com/noku-team/original-reviewer/commit/c42aa8df760ae7d3615600554996fdd245e592b2))
+
 ## [0.1.3](https://github.com/noku-team/original-reviewer/compare/v0.1.2...v0.1.3) (2026-12-29)
 
 
