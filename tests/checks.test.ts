@@ -2,11 +2,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { githubHost } from "../src/github/host.ts";
 
 const request = vi.hoisted(() => vi.fn());
+const before = vi.hoisted(() => vi.fn());
 vi.mock("@octokit/app", () => ({
   App: class {
     octokit = { request: async () => ({ data: { id: 11 } }) };
 
-    client = { request, hook: { before: () => undefined } };
+    client = { request, hook: { before } };
 
     async getInstallationOctokit() {
       return this.client;
@@ -17,6 +18,36 @@ vi.mock("@octokit/app", () => ({
 afterEach(() => {
   vi.unstubAllEnvs();
   request.mockReset();
+  before.mockReset();
+});
+
+it("provides a fresh abort signal to Octokit for every network request", async () => {
+  vi.stubEnv("GITHUB_APP_ID", "45");
+  vi.stubEnv("GITHUB_PRIVATE_KEY", "fixture");
+  vi.stubEnv("REVIEWER_INSTALLATION", "11");
+  request.mockResolvedValueOnce({ data: { check_runs: [] } });
+  await githubHost().setCheckRun({
+    repo: "org/test", pr: 7, sha: "abc", existingOnly: true, status: "completed", conclusion: "neutral",
+  });
+  const hook = before.mock.calls[0]?.[1] as (opts: object) => void;
+  const a = { request: { signal: undefined } };
+  const b = { request: { signal: undefined } };
+  hook(a);
+  hook(b);
+  expect(a.request.signal).toBeInstanceOf(AbortSignal);
+  expect(a.request.signal).not.toBe(b.request.signal);
+});
+
+it("does not complete the same check twice following a lost PATCH response", async () => {
+  vi.stubEnv("GITHUB_APP_ID", "45");
+  vi.stubEnv("GITHUB_PRIVATE_KEY", "fixture");
+  vi.stubEnv("REVIEWER_INSTALLATION", "11");
+  const own = {
+    id: 52, external_id: "reviewer-v2:7:abc", app: { id: 45 }, status: "completed", conclusion: "success",
+  };
+  request.mockResolvedValueOnce({ data: { check_runs: [own] } });
+  await githubHost().setCheckRun({ repo: "org/test", pr: 7, sha: "abc", status: "completed", conclusion: "success" });
+  expect(request).toHaveBeenCalledOnce();
 });
 
 it("finds the existing check by PR, SHA and App after restart, then patches its id", async () => {

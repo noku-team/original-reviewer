@@ -26,9 +26,10 @@ export type IndexJob = {
 };
 
 export type Job = ReviewJob | IndexJob;
+export type JobOutcome = "reviewed" | "stale" | "failed" | undefined;
 
 export type JobQueue = {
-  ack?(job: Job): Promise<void>;
+  ack?(job: Job, outcome?: JobOutcome): Promise<void>;
   heartbeat?(job: Job): Promise<boolean>;
   enqueue(job: Job): Promise<void>;
   take(): Promise<Job | undefined>;
@@ -135,14 +136,14 @@ export function redisQueue(url: string, scope = "live"): JobQueue {
         if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
         return redis.call('EXPIRE',KEYS[1],60)`, 1, lease, nonce.get(job) ?? "")) === 1;
     },
-    async ack(job) {
+    async ack(job, outcome) {
       const key = identity(job);
       await redis.eval(`
         if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
         redis.call('LPOP',KEYS[2])
         redis.call('HDEL',KEYS[3],ARGV[2])
-        redis.call('SET',KEYS[4],'1','EX',2592000)
-        return redis.call('DEL',KEYS[1])`, 4, lease, list, data, `${ns}done:${key}`, nonce.get(job) ?? "", key);
+        if ARGV[3] ~= 'stale' then redis.call('SET',KEYS[4],'1','EX',2592000) end
+        return redis.call('DEL',KEYS[1])`, 4, lease, list, data, `${ns}done:${key}`, nonce.get(job) ?? "", key, outcome ?? "");
     },
     async cancelReview(repo, pr, exceptSha) {
       let dropped = 0;

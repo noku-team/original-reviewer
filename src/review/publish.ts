@@ -22,7 +22,7 @@ function ensurePublished(status: number): void {
 export async function publishReview(opts: Publication & {
   host: GitHost;
   guard?: () => Promise<void>;
-}): Promise<{ check: "success" | "neutral" }> {
+}): Promise<{ check: "success" | "neutral"; accepted: number; fallback: number }> {
   const { host, repo, pr, sha, guard, placed } = opts;
   const previous = await host.published?.(repo, pr, sha);
   const fallback = [...(placed.unplaced ?? [])];
@@ -52,7 +52,7 @@ export async function publishReview(opts: Publication & {
     }
   }
   const summary = [
-    placed.summary.replace(/\n\nActionable comments posted: \d+$/, ""),
+    placed.summary.replace(/\n\nActionable comments posted: \d+(?=\n\n|$)/, ""),
     ...fallback, `Actionable comments posted: ${accepted}`,
     opts.graphPersisted ? "" : "Graph was not persisted.",
     opts.partial ? "Partial coverage. See excluded files above." : "",
@@ -91,5 +91,5 @@ export async function publishReview(opts: Publication & {
     conclusion: check,
     output: { title: "original-reviewer", summary },
   });
-  return { check };
+  return { check, accepted, fallback: fallback.length };
 }

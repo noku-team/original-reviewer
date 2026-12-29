@@ -4,7 +4,7 @@ import { loadEnv } from "../env.ts";
 import type { GitHost } from "../host.ts";
 import type { OriginalAuth, OriginalClient } from "../original/client.ts";
 import { getCredential, readState, updateState, openState, seal } from "../connect/store.ts";
-import type { Job, JobQueue, ReviewJob } from "../queue.ts";
+import type { Job, JobOutcome, JobQueue, ReviewJob } from "../queue.ts";
 import { descriptionIgnoresAutoReview } from "./commands.ts";
 import { parseMarker } from "./marker.ts";
 import { placeFindings } from "./place.ts";
@@ -50,23 +50,22 @@ export async function originalAuthFor(installationId: number): Promise<AuthResul
   return { kind: "missing-selfhost" };
 }
 
-function nodeIds(graphJson: unknown): string[] {
+export function symbolsFromDiff(diff: string, graphJson: unknown): string[] {
   if (typeof graphJson !== "object" || graphJson === null) return [];
   const { nodes } = (graphJson as { nodes?: unknown });
   if (!Array.isArray(nodes)) return [];
+  const paths = new Set([...diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1]));
   const ids: string[] = [];
   for (const node of nodes) {
     if (typeof node === "object" && node !== null) {
-      const rec = node as { id?: unknown; label?: unknown };
-      if (typeof rec.id === "string") ids.push(rec.id);
-      else if (typeof rec.label === "string") ids.push(rec.label);
+      const rec = node as { id?: unknown; label?: unknown; source_file?: unknown };
+      const id = typeof rec.id === "string" ? rec.id : rec.label;
+      if (typeof id !== "string" || !id) continue;
+      const match = typeof rec.source_file === "string" ? paths.has(rec.source_file) : diff.includes(id);
+      if (match) ids.push(id);
     }
   }
   return ids;
-}
-
-export function symbolsFromDiff(diff: string, graphJson: unknown): string[] {
-  return nodeIds(graphJson).filter((id) => diff.includes(id));
 }
 
 export function publicError(message: string): string {
@@ -109,7 +108,7 @@ async function persistGraph(
   }
 }
 
-export async function runJob(job: Job, deps: RunDeps): Promise<void> {
+export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
   if (job.kind === "index") {
     if (deps.policy) return;
     deps.log(`index ${job.repo} ${job.sha.slice(0, 7)}`);
@@ -145,7 +144,8 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
         await guard();
-        await publishReview({ ...data, host, guard });
+        const published = await publishReview({ ...data, host, guard });
+        deps.log(`published inline=${published.accepted} summaryOnly=${published.fallback} check=${published.check}`);
         break;
       } catch (error) {
         if (!policy || !host.published || attempt >= 3 || !(error instanceof Error)
@@ -164,11 +164,11 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
     await guard();
     if (policy) {
       const raw = await readState(pending);
-      if (raw === "done") return;
+      if (raw === "done") return "reviewed";
       if (raw) {
         const saved = JSON.parse(openState(pending, raw)) as Publication;
         await finish({ ...saved, inline: policy.inline });
-        return;
+        return "reviewed";
       }
     }
     deps.log(`review ${repo}#${pr} ${sha.slice(0, 7)} queuedMs=${started - (job.receivedAt ?? started)}`);
@@ -192,7 +192,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
         "failure",
         "Invalid .original-reviewer.yaml",
       );
-      return;
+      return "failed";
     }
 
     if (!config.autoReview.enabled && !job.fromCommand) return;
@@ -220,7 +220,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
         });
         await guard();
         await failCheck(deps.host, job, "neutral", "Original is not connected.");
-        return;
+        return "failed";
       case "missing-selfhost":
         deps.log("Original credential missing");
         await deps.host.upsertIssueComment({
@@ -230,7 +230,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
         });
         await guard();
         await failCheck(deps.host, job, "failure", "Original is not configured.");
-        return;
+        return "failed";
       case "api-key":
       case "bearer":
         break;
@@ -295,11 +295,21 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
       messages: assembled.messages,
       conversationId: mode === "follow-up" ? marker?.conversationId : undefined,
       auth,
-      shrink: () => assembleContext({ ...assembleInput, graphJson: {}, guidelines: [] }).messages,
+      shrink: () => {
+        assembled.omitted.push(...assembled.included);
+        return assembleContext({
+          ...assembleInput, budget: Math.floor(assembleInput.budget / 2), graphJson: {}, guidelines: [],
+        }).messages;
+      },
     });
     await guard();
     deps.log(`inference complete ms=${Date.now() - inference}`);
     const placed = placeFindings({ diff, review: result.review, requestChangesWorkflow: false });
+    if (!graphOk) assembled.omitted.push("graph unavailable");
+    if (assembled.omitted.length) {
+      placed.summary += `\n\nContext omitted: ${assembled.omitted.join(", ")}.`;
+      deps.log(`context omitted ${assembled.omitted.join(", ")}`);
+    }
     if (analysis?.excluded) placed.summary += `\n\nExcluded files: ${analysis.excluded}.`;
     const graphPersisted = graphOk && await persistGraph(deps, dir, repo);
     const data: Publication = {
@@ -315,9 +325,10 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
     };
     if (policy) await updateState(pending, seal(pending, JSON.stringify(data)), 86400);
     await finish(data);
+    return "reviewed";
   } catch (err) {
     const state = await status();
-    if (state === "off") return;
+    if (state === "off") return "stale";
     if (state === "stale") {
       await host.setCheckRun({
         repo,
@@ -328,7 +339,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
         conclusion: "neutral",
         output: { title: "original-reviewer", summary: "Superseded by another revision or PR state" },
       });
-      return;
+      return "stale";
     }
     const reason = err instanceof Error ? err.message : "";
     const known = /^(original (?:[0-9]{3}|timeout)|GitHub rejected review \([0-9]{3}\))$/;
@@ -356,6 +367,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
       await guard();
       await failCheck(host, job, reconnect ? "neutral" : "failure", summary);
     }
+    return "failed";
   } finally {
     if (dir) await deps.cleanup?.(dir);
   }

@@ -144,14 +144,14 @@ async function installationOctokit(repo: string) {
   const { data } = await app.octokit.request("GET /repos/{owner}/{repo}/installation", {
     owner,
     repo: name,
-    request: { timeout: 8000 },
+    request: { signal: AbortSignal.timeout(8000) },
   });
   if (process.env.REVIEWER_INSTALLATION && data.id !== Number(process.env.REVIEWER_INSTALLATION)) {
     throw new Error("Unexpected GitHub installation");
   }
   const client = await app.getInstallationOctokit(data.id);
   client.hook.before("request", (options) => {
-    Object.assign(options, { request: { ...options.request, timeout: 12000 } });
+    Object.assign(options, { request: { ...options.request, signal: AbortSignal.timeout(12000) } });
   });
   return client;
 }
@@ -334,7 +334,11 @@ export function githubHost(): GitHost {
         ...(opts.output && { output: { ...opts.output, summary: opts.output.summary.slice(0, 60000) } }),
       };
       if (run) {
-        if (run.status === "completed" && (opts.existingOnly || opts.status === "in_progress")) return;
+        if (run.status === "completed") {
+          const same = run.conclusion === opts.conclusion
+            && (!payload.output || run.output.summary === payload.output.summary);
+          if (opts.existingOnly || opts.status === "in_progress" || same) return;
+        }
         await octokit.request("PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}", {
           ...payload, check_run_id: run.id,
         });

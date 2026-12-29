@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryQueue, type ReviewJob } from "../src/queue.ts";
 import type { GitHost } from "../src/host.ts";
 import { originalClient } from "../src/original/client.ts";
-import { originalAuthFor, runJob, type RunDeps } from "../src/review/run.ts";
+import { originalAuthFor, runJob, symbolsFromDiff, type RunDeps } from "../src/review/run.ts";
 import { clearCredentials, saveCredential } from "../src/connect/store.ts";
 
 function job(over: Partial<ReviewJob> = {}): ReviewJob {
@@ -89,6 +89,30 @@ afterEach(() => {
 });
 
 describe("runJob", () => {
+  it("finds Graphify identifiers by changed source file without matching arbitrary substrings", () => {
+    const graph = { nodes: [
+      { id: "src_read_run", source_file: "src/Read.kt" }, { id: "a", source_file: "src/Other.kt" },
+    ] };
+    expect(symbolsFromDiff("diff --git a/src/Read.kt b/src/Read.kt\n+run()", graph)).toEqual(["src_read_run"]);
+  });
+  it("reports excluded context without leaking the omitted instructions", async () => {
+    const { deps, checks } = harness({
+      listGuidelines: async () => [{ path: "AGENTS.md", text: "private".repeat(60000) }],
+    });
+    await runJob(job(), deps);
+    expect(checks.at(-1)?.output?.summary).toContain("Context omitted: guidelines");
+    expect(checks.at(-1)?.output?.summary).not.toContain("private");
+  });
+
+  it("reports omitted context if Original rejects the first request as too large", async () => {
+    const { deps, fetchMock, checks } = harness({
+      listGuidelines: async () => [{ path: "AGENTS.md", text: "testing" }],
+    });
+    fetchMock.mockResolvedValueOnce(new Response("", { status: 413 }));
+    await runJob(job(), deps);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(checks.at(-1)?.output?.summary).toContain("Context omitted: guidelines");
+  });
   it("does not call Original for a draft when drafts are off", async () => {
     const { deps, fetchMock, checks } = harness();
     await runJob(job({ draft: true }), deps);

@@ -16,7 +16,7 @@ import { verifyGitHubSignature } from "./github/verify-webhook.ts";
 import { commandAllowed, HELP_TEXT, parseCommand } from "./review/commands.ts";
 import { loadGuidelines } from "./review/guidelines.ts";
 import { runJob } from "./review/run.ts";
-import { memoryQueue, redisQueue, type Job, type JobQueue, type ReviewJob } from "./queue.ts";
+import { memoryQueue, redisQueue, type Job, type JobOutcome, type JobQueue, type ReviewJob } from "./queue.ts";
 
 export type PullRef = { sha: string; baseSha: string; forkRepo?: string | undefined };
 
@@ -27,7 +27,7 @@ export type AppDeps = {
   queue: JobQueue;
   webhookSecret: string;
   slug: string;
-  runJob?: ((job: Job) => Promise<void>) | undefined;
+  runJob?: ((job: Job) => Promise<JobOutcome>) | undefined;
   fetch?: typeof fetch | undefined;
   resolvePull?: ((repo: string, pr: number) => Promise<PullRef>) | undefined;
   postComment?: ((repo: string, pr: number, body: string) => Promise<void>) | undefined;
@@ -340,7 +340,12 @@ export async function openQueue(redisUrl?: string, scope?: string): Promise<JobQ
   return ok && redisUrl ? redisQueue(redisUrl, scope) : memoryQueue();
 }
 
-async function consume(queue: JobQueue, run: (job: Job) => Promise<void>): Promise<void> {
+async function consume(queue: JobQueue, run: (job: Job) => Promise<JobOutcome>): Promise<void> {
+  let failures = 0;
+  const recordFailure = () => {
+    failures += 1;
+    if (failures >= 3) console.error(`reviewer alert consecutive failures=${failures}`);
+  };
   for (;;) {
     try {
       const job = await queue.take();
@@ -353,13 +358,16 @@ async function consume(queue: JobQueue, run: (job: Job) => Promise<void>): Promi
       }, 15000);
       const alarm = setTimeout(() => { console.error("review running longer than five minutes"); }, 300000);
       try {
-        await run(job);
-        await queue.ack?.(job);
+        const outcome = await run(job);
+        await queue.ack?.(job, outcome);
+        if (outcome === "failed") recordFailure();
+        if (outcome === "reviewed") failures = 0;
       } finally {
         clearInterval(beat);
         clearTimeout(alarm);
       }
     } catch {
+      recordFailure();
       console.error("worker failed, unconfirmed work will be reclaimed");
       await new Promise<void>((done) => { setTimeout(done, 2000); });
     }
@@ -405,7 +413,7 @@ export async function start(): Promise<void> {
     runJob: async (job) => {
       if (job.kind !== "review") return;
       const cache = graphCache(job);
-      await runJob(job, {
+      return runJob(job, {
         policy,
         host,
         queue,

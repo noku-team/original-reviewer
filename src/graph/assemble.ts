@@ -9,7 +9,7 @@ export type AssembleInput = {
   previousFindings?: unknown;
 };
 
-export type AssembleResult = { messages: string[] };
+export type AssembleResult = { messages: string[]; omitted: string[]; included: string[] };
 
 function bytes(text: string): number {
   return Buffer.byteLength(text);
@@ -38,12 +38,13 @@ function sliceGraph(graphJson: unknown, changedSymbols: string[]): unknown {
   const links = Array.isArray(rec.links)
     ? rec.links.filter((l): l is Record<string, unknown> => typeof l === "object" && l !== null)
     : [];
-  const keep = new Set(changedSymbols);
+  const changed = new Set(changedSymbols);
+  const keep = new Set(changed);
   for (const link of links) {
     const source = linkEnd(link.source);
     const target = linkEnd(link.target);
-    if (source && keep.has(source) && target) keep.add(target);
-    if (target && keep.has(target) && source) keep.add(source);
+    if (source && changed.has(source) && target) keep.add(target);
+    if (target && changed.has(target) && source) keep.add(source);
   }
   return {
     nodes: nodes.filter((node) => {
@@ -58,26 +59,18 @@ function sliceGraph(graphJson: unknown, changedSymbols: string[]): unknown {
   };
 }
 
-function extraChunks(input: AssembleInput): string[] {
-  const chunks: string[] = [];
+function extraChunks(input: AssembleInput) {
+  const chunks: { name: string; text: string }[] = [];
   if (input.guidelines.length > 0) {
     const body = input.guidelines.map((g) => `### ${g.path}\n\n${g.text}`).join("\n\n");
-    chunks.push(`\n\n## Guidelines\n\n${body}`);
+    chunks.push({ name: "guidelines", text: `\n\n## Guidelines\n\n${body}` });
   }
   const graph = sliceGraph(input.graphJson, input.changedSymbols);
   const graphText = JSON.stringify(graph);
   if (graphText !== '{"nodes":[],"links":[]}') {
-    chunks.push(`\n\n## Graph slice\n\n${graphText}`);
+    chunks.push({ name: "graph", text: `\n\n## Graph slice\n\n${graphText}` });
   }
   return chunks;
-}
-
-function fitExtras(first: string, chunks: string[], budget: number): string {
-  let out = first;
-  for (const chunk of chunks) {
-    if (bytes(out + chunk) <= budget) out += chunk;
-  }
-  return out;
 }
 
 function header(input: AssembleInput): string {
@@ -114,10 +107,19 @@ function splitUtf8(text: string, limit: number): string[] {
 
 export function assembleContext(input: AssembleInput): AssembleResult {
   const prefix = header(input);
+  const chunks = extraChunks(input);
   const continued = "## Pull request diff (continued)\n\n";
   if (bytes(prefix + input.diff) <= input.budget) {
-    const first = fitExtras(prefix + input.diff, extraChunks(input), input.budget);
-    return { messages: [first] };
+    const included = [];
+    const omitted = [];
+    let first = prefix + input.diff;
+    for (const chunk of chunks) {
+      if (bytes(first + chunk.text) <= input.budget) {
+        first += chunk.text;
+        included.push(chunk.name);
+      } else omitted.push(chunk.name);
+    }
+    return { messages: [first], omitted, included };
   }
   if (bytes(prefix) > input.budget - 4 || bytes(continued) > input.budget - 4) {
     throw new Error("Review instructions exceed message budget");
@@ -130,5 +132,5 @@ export function assembleContext(input: AssembleInput): AssembleResult {
   for (const part of splitUtf8(rest, nextRoom)) {
     if (part) messages.push(continued + part);
   }
-  return { messages };
+  return { messages, omitted: chunks.map((c) => c.name), included: [] };
 }

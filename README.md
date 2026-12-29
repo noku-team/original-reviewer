@@ -19,6 +19,8 @@ Original Reviewer is a GitHub App that posts advisory PR reviews. It runs only f
 
 The PR binding lasts 30 days. Use fresh branch names for a new pilot. The check identifies the PR and commit through its external ID. On recovery the worker reconciles threads and reviews authored by the App before posting. The graph cache is encrypted, scoped to the installation, repository, PR and base revision and expires after a day. No graph reference is pushed to the repository.
 
+Monitor worker logs for `review running longer than five minutes` and `reviewer alert consecutive failures`. The latter starts at three failures in one process and resets on a completed review. Connect these log events to the deployment's alerting system. Track `queuedMs`, inference latency, accepted inline counts and summary fallbacks separately. A stopped worker may leave a check open if publication is disabled in flight. Inspect those checks before restarting.
+
 ## Install
 
 ### 1. Bun 1.3+
@@ -184,6 +186,8 @@ Guideline files loaded when present: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cu
 Reviews use `COMMENT` and the check reports the technical outcome. Repository settings cannot turn on approval or change requests. Only signed PR events in scope can enqueue reviews. Mentions, check reruns and standalone pushes are disabled during the pilot. The PR body can still opt out with `@original-reviewer ignore`.
 
 GitHub inline rejections appear in the summary and only accepted threads count. After a successful review, the next diff starts at its SHA if ancestry and base still match. Large diffs are filtered before reading content and bounded by file count and byte size. Oversized files and incomplete coverage are reported. The default prompt prioritizes reproducible defects and accounts for template escaping.
+
+Graph context covers nodes from changed files and their direct neighbors. The review reports omitted guidelines or graph data when the message budget is exhausted. An HTTP 413 triggers one retry with a smaller message size and no optional context.
 
 ## Develop
 

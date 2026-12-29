@@ -30,6 +30,19 @@ describe("memoryQueue", () => {
 });
 
 describe("redisQueue", () => {
+  it.skipIf(!process.env.REDIS_URL)("admits the same SHA after a draft cancellation until a review completes", async () => {
+    const queue = redisQueue(process.env.REDIS_URL ?? "", crypto.randomUUID());
+    await queue.enqueue(review("aaa"));
+    const stale = await queue.take();
+    if (!stale) throw new Error("Missing first job");
+    await queue.ack?.(stale, "stale");
+    await queue.enqueue(review("aaa"));
+    const ready = await queue.take();
+    expect(ready).toEqual(review("aaa"));
+    if (ready) await queue.ack?.(ready);
+    await queue.enqueue(review("aaa"));
+    expect(await queue.take()).toBeUndefined();
+  });
   it.skipIf(!process.env.REDIS_URL)(
     "drops superseded review jobs and yields only the current sha",
     async () => {

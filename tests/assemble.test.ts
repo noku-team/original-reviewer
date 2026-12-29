@@ -17,6 +17,15 @@ const base = {
 };
 
 describe("assembleContext", () => {
+  it("only sends direct dependencies even when edges form a long ordered chain", () => {
+    const graph = {
+      nodes: [{ id: "Foo" }, { id: "Bar" }, { id: "Unrelated" }],
+      links: [{ source: "Foo", target: "Bar" }, { source: "Bar", target: "Unrelated" }],
+    };
+    const { messages } = assembleContext({ ...base, graphJson: graph, budget: 400000, mode: "first" });
+    expect(messages[0]).toContain("Bar");
+    expect(messages[0]).not.toContain("Unrelated");
+  });
   it("keeps the full diff and Foo neighbors under the default budget", () => {
     const { messages } = assembleContext({ ...base, budget: 400000, mode: "first" });
     expect(messages[0]).toContain("## Review skill");
