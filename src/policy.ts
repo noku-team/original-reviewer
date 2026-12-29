@@ -1,29 +1,45 @@
-import { readState, updateState } from "./connect/store.ts";
+import { readState } from "./connect/store.ts";
 import type { ReviewJob } from "./queue.ts";
 import type { GitHost } from "./host.ts";
 
 export type Policy = {
   installation: number;
-  repository: number;
-  repo: string;
-  head: string;
-  base: string;
+  repositories: ReadonlyMap<string, number>;
   admin: string;
-  inline: boolean;
+  concurrency: number;
 };
+
+const target = "beta";
+
+function validId(id: unknown): id is number {
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+}
 
 export function policyFromEnv(env = process.env): Policy | null {
   if (env.REVIEWER_ENABLED !== "true") return null;
-  const installation = Number(env.REVIEWER_INSTALLATION);
-  const repository = Number(env.REVIEWER_REPOSITORY_ID);
-  const repo = env.REVIEWER_REPOSITORY;
-  const admin = env.REVIEWER_ADMIN_SUB;
-  const head = env.REVIEWER_HEAD;
-  const base = env.REVIEWER_BASE;
-  if (!Number.isSafeInteger(installation) || installation < 1 || !Number.isSafeInteger(repository) || repository < 1
-      || !repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !admin?.trim() || !head || !base || head === base
-      || ![head, base].every((v) => /^[\w./-]+$/.test(v) && !v.includes(".."))) return null;
-  return { installation, repository, repo, admin, head, base, inline: env.REVIEWER_INLINE === "true" };
+  const admin = env.REVIEWER_ADMIN_SUB?.trim();
+  const installation = env.REVIEWER_INSTALLATION ?? "";
+  const concurrency = env.REVIEWER_CONCURRENCY ?? "2";
+  if (!admin || !/^[1-9]\d*$/.test(installation) || !validId(Number(installation))
+    || !/^[1-4]$/.test(concurrency)) return null;
+
+  // Refuse ambiguous upgrades from the single-PR pilot. The target is never configurable.
+  if (env.REVIEWER_HEAD || env.REVIEWER_REPOSITORY || env.REVIEWER_REPOSITORY_ID
+    || (env.REVIEWER_BASE && env.REVIEWER_BASE !== target)) return null;
+
+  const repositories = new Map<string, number>();
+  const names = new Set<string>();
+  const ids = new Set<number>();
+  for (const pair of (env.REVIEWER_REPOSITORIES ?? "").split(",")) {
+    const match = /^([\w-]+\/[\w.-]+):([1-9]\d*)$/.exec(pair.trim());
+    const name = match?.[1];
+    const id = Number(match?.[2]);
+    if (!name || /\/\.{1,2}$/.test(name) || !validId(id) || ids.has(id) || names.has(name.toLowerCase())) return null;
+    ids.add(id);
+    names.add(name.toLowerCase());
+    repositories.set(name, id);
+  }
+  return { installation: Number(installation), repositories, admin, concurrency: Number(concurrency) };
 }
 
 export async function active(policy: Policy): Promise<boolean> {
@@ -31,21 +47,19 @@ export async function active(policy: Policy): Promise<boolean> {
 }
 
 type Pull = Awaited<ReturnType<GitHost["getPull"]>>;
+type Ref = { sha?: string; ref?: string; repo?: { id?: number; full_name?: string } };
 type RawPull = {
   number?: number;
   state?: string;
   draft?: boolean;
-  head?: { sha?: string; ref?: string; repo?: { id?: number } };
-  base?: { sha?: string; ref?: string; repo?: { id?: number } };
+  head?: Ref;
+  base?: Ref;
 };
 
-function pin(p: Policy): string {
-  return `pin:${p.installation}:${p.repository}:${p.head}:${p.base}`;
-}
-
-function allowed(p: Policy, pull: Pull): boolean {
-  return pull.state === "open" && !pull.draft && !pull.forkRepo && pull.headId === p.repository
-    && pull.baseId === p.repository && pull.head === p.head && pull.base === p.base;
+function matches(pull: Pull, id: number, sha: string): boolean {
+  return pull.state === "open" && !pull.draft && !pull.forkRepo && pull.headId === id
+    && pull.baseId === id && Boolean(pull.head) && pull.head !== target && pull.base === target
+    && pull.sha === sha && Boolean(pull.baseSha);
 }
 
 export async function admit(
@@ -56,23 +70,25 @@ export async function admit(
   const { installation, repository, pull_request: pr } = body as {
     installation?: { id?: number }; repository?: { id?: number; full_name?: string }; pull_request?: RawPull;
   };
-  if (installation?.id !== p.installation || repository?.id !== p.repository || repository.full_name !== p.repo
-    || !pr?.number || !Number.isSafeInteger(pr.number) || pr.number < 1 || pr.state !== "open" || pr.draft !== false
-    || pr.head?.repo?.id !== p.repository || pr.base?.repo?.id !== p.repository
-    || pr.head.ref !== p.head || pr.base.ref !== p.base || !await active(p)) return false;
-  const n = String(pr.number);
-  const saved = await readState(pin(p));
-  if (saved !== n && (saved || body.action !== "opened")) return false;
-  const live = await resolve(p.repo, pr.number);
-  if (!allowed(p, live) || live.sha !== pr.head.sha || live.baseSha !== pr.base.sha) return false;
-  if (!saved) await updateState(pin(p), n, 30 * 86400, null);
-  return (await readState(pin(p))) === n;
+  const repo = repository?.full_name;
+  const id = repository?.id;
+  if (installation?.id !== p.installation || !repo || !validId(id) || p.repositories.get(repo) !== id
+    || !validId(pr?.number) || pr.state !== "open" || pr.draft !== false
+    || pr.head?.repo?.id !== id || pr.base?.repo?.id !== id
+    || pr.head.repo.full_name !== repo || pr.base.repo.full_name !== repo
+    || !pr.head.ref || pr.head.ref === target || pr.base.ref !== target
+    || !pr.head.sha || !pr.base.sha || !await active(p)) return false;
+  const live = await resolve(repo, pr.number);
+  return live.head === pr.head.ref && live.baseSha === pr.base.sha && matches(live, id, pr.head.sha);
 }
 
-export async function checkJob(p: Policy, job: ReviewJob, host: GitHost): Promise<"current" | "stale" | "off"> {
-  if (job.repo !== p.repo || job.installationId !== p.installation || job.fromCommand || job.forkRepo || job.draft
-    || (await readState(pin(p))) !== String(job.pr) || !await active(p)) return "off";
+type Status = "current" | "stale" | "off" | { changedBase: string };
+
+export async function checkJob(p: Policy, job: ReviewJob, host: GitHost): Promise<Status> {
+  const id = p.repositories.get(job.repo);
+  if (!id || job.repositoryId !== id || job.installationId !== p.installation || !validId(job.pr)
+    || job.fromCommand || job.forkRepo || job.draft || !await active(p)) return "off";
   const live = await host.getPull(job);
-  if (!allowed(p, live) || live.sha !== job.sha || live.baseSha !== job.baseSha) return "stale";
-  return "current";
+  if (!matches(live, id, job.sha)) return "stale";
+  return live.baseSha === job.baseSha ? "current" : { changedBase: live.baseSha };
 }

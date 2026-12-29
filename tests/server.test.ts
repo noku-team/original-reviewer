@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { memoryQueue } from "../src/queue.ts";
-import { createApp, openQueue } from "../src/server.ts";
+import { createApp, createService, openQueue } from "../src/server.ts";
 
 const secret = "whsec";
 
@@ -23,6 +23,25 @@ const syncPayload = JSON.stringify({
 });
 
 describe("createApp webhooks", () => {
+  it("can start the real HTTP app disabled without a worker, Redis or GitHub credentials", async () => {
+    vi.stubEnv("REVIEWER_ENABLED", "false");
+    vi.stubEnv("GITHUB_WEBHOOK_SECRET", secret);
+    vi.stubEnv("REDIS_URL", undefined);
+    vi.stubEnv("GITHUB_PRIVATE_KEY", undefined);
+    try {
+      const service = await createService();
+      expect((await service.request("/")).status).toBe(200);
+      const res = await service.request("/github/webhooks", {
+        method: "POST",
+        headers: { "x-hub-signature-256": sign(syncPayload), "x-github-event": "pull_request" },
+        body: syncPayload,
+      });
+      expect(await res.text()).toBe("disabled");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("rejects a bad signature without enqueueing", async () => {
     const queue = memoryQueue();
     const app = createApp({ localEvents: true, queue, webhookSecret: secret, slug: "original-reviewer" });

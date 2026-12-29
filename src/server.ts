@@ -22,6 +22,7 @@ export type PullRef = { sha: string; baseSha: string; forkRepo?: string | undefi
 
 export type AppDeps = {
   policy?: Policy | null;
+  signal?: AbortSignal;
   livePull?: GitHost["getPull"];
   localEvents?: boolean;
   queue: JobQueue;
@@ -51,6 +52,14 @@ function bool(value: unknown): boolean {
 
 const REVIEW_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"]);
 
+function reviewEvent(body: Record<string, unknown>): boolean {
+  const { action, changes } = body;
+  if (action === "edited") {
+    return isRecord(changes) && isRecord(changes.base) && isRecord(changes.base.ref);
+  }
+  return typeof action === "string" && REVIEW_ACTIONS.has(action);
+}
+
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
   const { policy } = deps;
@@ -58,7 +67,7 @@ export function createApp(deps: AppDeps): Hono {
     fetch: deps.fetch,
     admin: async (id) => (id === policy?.installation && await active(policy) ? policy.admin : undefined),
   });
-  if (deps.runJob && policy) void consume(deps.queue, deps.runJob);
+  if (deps.runJob && policy) startWorkers(deps.queue, deps.runJob, policy.concurrency, deps.signal);
 
   app.post("/github/webhooks", async (c) => {
     const payload = await c.req.text();
@@ -88,7 +97,7 @@ export function createApp(deps: AppDeps): Hono {
     try {
       if (policy) {
         const { livePull } = deps;
-        if (event !== "pull_request" || !livePull || !action || !REVIEW_ACTIONS.has(action)
+        if (event !== "pull_request" || !livePull || !reviewEvent(body)
           || !await admit(policy, body, (name, pr) => livePull({ repo: name, pr }))) {
           return c.body("ignored", 202);
         }
@@ -153,8 +162,7 @@ async function enqueuePullRequest(
   body: Record<string, unknown>,
   deps: AppDeps,
 ): Promise<void> {
-  const action = str(body.action);
-  if (!action || !REVIEW_ACTIONS.has(action)) return;
+  if (!reviewEvent(body)) return;
   const pr = isRecord(body.pull_request) ? body.pull_request : undefined;
   const repo = repoName(body);
   const inst = installationId(body);
@@ -180,6 +188,11 @@ async function enqueuePullRequest(
     receivedAt: Date.now(),
     paused: await isPaused(pauseKey(repo, number)),
   };
+  if (deps.policy) {
+    const repositoryId = deps.policy.repositories.get(repo);
+    if (!repositoryId) return;
+    job.repositoryId = repositoryId;
+  }
   if (headRepo && headRepo !== repo) job.forkRepo = headRepo;
   if (!deps.policy) await deps.queue.cancelReview(repo, number, sha);
   await deps.queue.enqueue(job);
@@ -340,13 +353,29 @@ export async function openQueue(redisUrl?: string, scope?: string): Promise<JobQ
   return ok && redisUrl ? redisQueue(redisUrl, scope) : memoryQueue();
 }
 
-async function consume(queue: JobQueue, run: (job: Job) => Promise<JobOutcome>): Promise<void> {
+function startWorkers(
+  queue: JobQueue,
+  run: (job: Job) => Promise<JobOutcome>,
+  concurrency: number,
+  signal?: AbortSignal,
+): void {
   let failures = 0;
-  const recordFailure = () => {
+  const record = (outcome: JobOutcome) => {
+    if (outcome === "reviewed") failures = 0;
+    if (outcome !== "failed") return;
     failures += 1;
     if (failures >= 3) console.error(`reviewer alert consecutive failures=${failures}`);
   };
-  for (;;) {
+  for (let i = 0; i < concurrency; i++) void consume(queue, run, record, signal);
+}
+
+async function consume(
+  queue: JobQueue,
+  run: (job: Job) => Promise<JobOutcome>,
+  record: (outcome: JobOutcome) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  while (!signal?.aborted) {
     try {
       const job = await queue.take();
       if (!job) {
@@ -360,30 +389,28 @@ async function consume(queue: JobQueue, run: (job: Job) => Promise<JobOutcome>):
       try {
         const outcome = await run(job);
         await queue.ack?.(job, outcome);
-        if (outcome === "failed") recordFailure();
-        if (outcome === "reviewed") failures = 0;
+        record(outcome);
       } finally {
         clearInterval(beat);
         clearTimeout(alarm);
       }
     } catch {
-      recordFailure();
+      record("failed");
       console.error("worker failed, unconfirmed work will be reclaimed");
       await new Promise<void>((done) => { setTimeout(done, 2000); });
     }
   }
 }
 
-export async function start(): Promise<void> {
+// Allow an isolated run to supply its own Git transport and bind only to loopback.
+export async function createService(host: GitHost = githubHost()): Promise<Hono> {
   const env = loadEnv();
   if (!env.webhookSecret) throw new Error("GITHUB_WEBHOOK_SECRET is required");
   const policy = policyFromEnv();
   const common = { webhookSecret: env.webhookSecret, slug: env.githubAppSlug };
-  const port = Number(process.env.PORT ?? 3000);
   if (!policy) {
     console.log("reviewer disabled, no active scope");
-    listen(createApp({ ...common, policy, queue: memoryQueue() }), port);
-    return;
+    return createApp({ ...common, policy, queue: memoryQueue() });
   }
   if (!process.env.REDIS_URL || !process.env.GITHUB_PRIVATE_KEY || !process.env.GITHUB_APP_ID) {
     throw new Error("Redis and GitHub App credentials required");
@@ -394,9 +421,8 @@ export async function start(): Promise<void> {
     || !process.env.ORIGINAL_CONNECT_AUTHORIZE_URL?.startsWith("https://")) {
     throw new Error("Configure installation-scoped Original Connect over HTTPS");
   }
-  const scope = [policy.installation, policy.repository, policy.head, policy.base].join(":");
+  const scope = `beta:${policy.installation}`;
   const queue = await openQueue(process.env.REDIS_URL, scope);
-  const host = githubHost();
   const original = originalClient({ baseUrl: env.originalApiBase, botId: env.originalBotId });
   const skill = await readFile(new URL("../docs/reviewer/SKILL.md", import.meta.url), "utf8");
   const maintain = async () => {
@@ -412,7 +438,6 @@ export async function start(): Promise<void> {
     livePull: (opts) => host.getPull(opts),
     runJob: async (job) => {
       if (job.kind !== "review") return;
-      const cache = graphCache(job);
       return runJob(job, {
         policy,
         host,
@@ -424,7 +449,7 @@ export async function start(): Promise<void> {
           return token ? { kind: "bearer", token } : { kind: "missing-hosted" };
         },
         slug: env.githubAppSlug,
-        log: (msg) => { console.log(msg); },
+        log: (msg) => { console.log(`${msg} [${job.repo}#${job.pr} ${job.sha.slice(0, 7)}]`); },
         workspace: () => mkdtemp(join(tmpdir(), "or-")),
         cleanup: async (used) => { await rm(used, { recursive: true, force: true }); },
         readYaml: async (_job, used) => {
@@ -437,16 +462,20 @@ export async function start(): Promise<void> {
         getDiff: async (review, used) => pullDiff(used, review.baseSha, review.sha),
         listGuidelines: async (_job, used) => loadGuidelines(used),
         listIssueBodies: async (review) => host.listIssueComments(review),
-        fetchGraph: (used) => cache.restore(used),
+        fetchGraph: (used, base) => graphCache(job, base).restore(used),
         pushGraph: () => Promise.reject(new Error("Remote graph writes disabled")),
         runGraphifyUpdate,
         readGraph: async (used) => JSON.parse(await readFile(join(used, "graphify-out/graph.json"), "utf8")) as unknown,
-        commitGraph: (used) => cache.save(used),
+        commitGraph: (used, base) => graphCache(job, base).save(used),
       });
     },
   });
-  listen(app, port);
-  console.log(`reviewer scoped, connect scope ${connectScope()}`);
+  console.log(`reviewer scoped, base=beta repositories=${policy.repositories.size} concurrency=${policy.concurrency} connect scope ${connectScope()}`);
+  return app;
+}
+
+export async function start(): Promise<void> {
+  listen(await createService(), Number(process.env.PORT ?? 3000));
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

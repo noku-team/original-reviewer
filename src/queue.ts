@@ -5,6 +5,7 @@ export type ReviewJob = {
   kind: "review";
   receivedAt?: number;
   installationId: number;
+  repositoryId?: number;
   repo: string;
   forkRepo?: string;
   pr: number;
@@ -48,21 +49,35 @@ function isSupersededReview(job: Job, repo: string, pr: number, exceptSha: strin
 export function memoryQueue(): JobQueue {
   const jobs: Job[] = [];
   const currentSha = new Map<string, string>();
+  const running = new Map<string, Job>();
+  const done = new Set<string>();
   return {
     enqueue(job) {
-      if (!jobs.some((item) => identity(item) === identity(job))) jobs.push(job);
+      const key = identity(job);
+      if (done.has(key) || jobs.some((item) => identity(item) === key)) return Promise.resolve();
+      jobs.push({ ...job });
       if (job.kind === "review") currentSha.set(reviewKey(job.repo, job.pr), job.sha);
       return Promise.resolve();
     },
     take() {
-      return Promise.resolve(jobs.shift());
+      const job = jobs.find((item) => !running.has(group(item)));
+      if (job) running.set(group(job), job);
+      return Promise.resolve(job);
+    },
+    ack(job, outcome) {
+      if (running.get(group(job)) === job) {
+        running.delete(group(job));
+        jobs.splice(jobs.indexOf(job), 1);
+        if (outcome !== "stale") done.add(identity(job));
+      }
+      return Promise.resolve();
     },
     cancelReview(repo, pr, exceptSha) {
       currentSha.set(reviewKey(repo, pr), exceptSha);
       const before = jobs.length;
       for (let i = jobs.length - 1; i >= 0; i--) {
         const job = jobs[i];
-        if (job && isSupersededReview(job, repo, pr, exceptSha)) jobs.splice(i, 1);
+        if (job && running.get(group(job)) !== job && isSupersededReview(job, repo, pr, exceptSha)) jobs.splice(i, 1);
       }
       return Promise.resolve(before - jobs.length);
     },
@@ -83,38 +98,60 @@ function parseJob(raw: string): Job {
   return value as Job;
 }
 
-function identity(job: Job): string {
-  return [job.kind, job.installationId, job.repo, job.kind === "review" ? job.pr : "-", job.sha].join(":");
+function group(job: Job): string {
+  return job.kind === "review" ? reviewKey(job.repo, job.pr) : `index:${job.repo}`;
 }
 
-// One lease for the single serial worker. A crash leaves the job at the front
-// until another worker can claim it. Every mutation checks the owner's nonce.
+function identity(job: Job): string {
+  const repositoryId = job.kind === "review" ? job.repositoryId : undefined;
+  return [job.kind, job.installationId, repositoryId, group(job), job.sha].join(":");
+}
+
+// One scope per installation. The sorted set contains one entry per PR, scored
+// by its ready time or lease deadline. The head remains available for crash
+// recovery. Only that PR's backlog waits while its head is being processed.
+const clock = `
+  local t = redis.call('TIME')
+  local now = t[1] * 1000 + math.floor(t[2] / 1000)`;
+const verifyOwner = `${clock}
+  local deadline = redis.call('ZSCORE', KEYS[1], ARGV[1])
+  if not deadline or tonumber(deadline) <= now
+    or redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end`;
+
 export function redisQueue(url: string, scope = "live"): JobQueue {
   const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1 });
   const ns = `original-reviewer:v2:{queue}:${scope}:`;
-  const list = `${ns}ready`;
+  const due = `${ns}due`;
+  const owners = `${ns}owners`;
+  const heads = `${ns}heads`;
   const data = `${ns}jobs`;
-  const lease = `${ns}lease`;
+  const pending = (id: string) => `${ns}pending:${id}`;
   const nonce = new WeakMap<Job, string>();
   const current = (repo: string, pr: number) => ns + reviewKey(repo, pr);
   return {
     async enqueue(job) {
       const key = identity(job);
-      const script = `
-        if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
-        if redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2]) == 1 then
-          redis.call('RPUSH',KEYS[2],ARGV[1])
-        end
-        if ARGV[3] ~= '' then redis.call('SET',KEYS[4],ARGV[3],'EX',2592000) end
-        return 1`;
+      const id = group(job);
       const shaKey = job.kind === "review" ? current(job.repo, job.pr) : `${ns}index`;
       await redis.eval(
-        script,
-        4,
+        `${clock}
+        if redis.call('EXISTS', KEYS[5]) == 1
+          or redis.call('HSETNX', KEYS[3], ARGV[2], ARGV[3]) == 0 then return 0 end
+        if redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2]) == 1 then
+          redis.call('ZADD', KEYS[1], now, ARGV[1])
+        else
+          redis.call('RPUSH', KEYS[4], ARGV[2])
+        end
+        if ARGV[4] ~= '' then redis.call('SET', KEYS[6], ARGV[4], 'EX', 2592000) end
+        return 1`,
+        6,
+        due,
+        heads,
         data,
-        list,
+        pending(id),
         `${ns}done:${key}`,
         shaKey,
+        id,
         key,
         JSON.stringify(job),
         job.kind === "review" ? job.sha : "",
@@ -122,41 +159,82 @@ export function redisQueue(url: string, scope = "live"): JobQueue {
     },
     async take() {
       const token = randomUUID();
-      const raw = await redis.eval(`
-        local id = redis.call('LINDEX',KEYS[1],0)
-        if not id or not redis.call('SET',KEYS[3],ARGV[1],'NX','EX',60) then return nil end
-        return redis.call('HGET',KEYS[2],id)`, 3, list, data, lease, token);
+      const raw = await redis.eval(`${clock}
+        local id = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 1)[1]
+        if not id then return nil end
+        local key = redis.call('HGET', KEYS[3], id)
+        redis.call('HSET', KEYS[2], id, ARGV[1])
+        redis.call('ZADD', KEYS[1], now + 60000, id)
+        return redis.call('HGET', KEYS[4], key)`, 4, due, owners, heads, data, token);
       if (typeof raw !== "string") return undefined;
       const job = parseJob(raw);
       nonce.set(job, token);
       return job;
     },
     async heartbeat(job) {
-      return (await redis.eval(`
-        if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
-        return redis.call('EXPIRE',KEYS[1],60)`, 1, lease, nonce.get(job) ?? "")) === 1;
+      return (await redis.eval(`${verifyOwner}
+        redis.call('ZADD', KEYS[1], now + 60000, ARGV[1])
+        return 1`, 2, due, owners, group(job), nonce.get(job) ?? "")) === 1;
     },
     async ack(job, outcome) {
       const key = identity(job);
-      await redis.eval(`
-        if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
-        redis.call('LPOP',KEYS[2])
-        redis.call('HDEL',KEYS[3],ARGV[2])
-        if ARGV[3] ~= 'stale' then redis.call('SET',KEYS[4],'1','EX',2592000) end
-        return redis.call('DEL',KEYS[1])`, 4, lease, list, data, `${ns}done:${key}`, nonce.get(job) ?? "", key, outcome ?? "");
+      const id = group(job);
+      await redis.eval(
+        `${verifyOwner}
+        if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[3] then return 0 end
+        redis.call('HDEL', KEYS[2], ARGV[1])
+        redis.call('HDEL', KEYS[4], ARGV[3])
+        if ARGV[4] ~= 'stale' then redis.call('SET', KEYS[6], '1', 'EX', 2592000) end
+        local nextKey = redis.call('LPOP', KEYS[5])
+        if nextKey then
+          redis.call('HSET', KEYS[3], ARGV[1], nextKey)
+          redis.call('ZADD', KEYS[1], now, ARGV[1])
+        else
+          redis.call('HDEL', KEYS[3], ARGV[1])
+          redis.call('ZREM', KEYS[1], ARGV[1])
+        end
+        return 1`,
+        6,
+        due,
+        owners,
+        heads,
+        data,
+        pending(id),
+        `${ns}done:${key}`,
+        id,
+        nonce.get(job) ?? "",
+        key,
+        outcome ?? "",
+      );
     },
     async cancelReview(repo, pr, exceptSha) {
-      let dropped = 0;
-      const entries = await redis.hgetall(data);
-      for (const [id, raw] of Object.entries(entries)) {
-        if (!isSupersededReview(parseJob(raw), repo, pr, exceptSha)) continue;
-        const removed = await redis.eval(`
-          if redis.call('GET',KEYS[3]) and redis.call('LINDEX',KEYS[1],0)==ARGV[1] then return 0 end
-          redis.call('LREM',KEYS[1],1,ARGV[1])
-          return redis.call('HDEL',KEYS[2],ARGV[1])`, 3, list, data, lease, id);
-        dropped += Number(removed);
-      }
-      return dropped;
+      const id = reviewKey(repo, pr);
+      const removed = await redis.eval(`
+        redis.call('SET', KEYS[6], ARGV[2], 'EX', 2592000)
+        local head = redis.call('HGET', KEYS[3], ARGV[1])
+        if not head then return 0 end
+        local dropped = 0
+        local function keep(key)
+          local raw = redis.call('HGET', KEYS[4], key)
+          if cjson.decode(raw).sha == ARGV[2] then return true end
+          dropped = dropped + redis.call('HDEL', KEYS[4], key)
+          return false
+        end
+        for i = 1, redis.call('LLEN', KEYS[5]) do
+          local key = redis.call('LPOP', KEYS[5])
+          if keep(key) then redis.call('RPUSH', KEYS[5], key) end
+        end
+        if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 0 and not keep(head) then
+          local nextKey = redis.call('LPOP', KEYS[5])
+          if nextKey then
+            redis.call('HSET', KEYS[3], ARGV[1], nextKey)
+          else
+            redis.call('HDEL', KEYS[3], ARGV[1])
+            redis.call('ZREM', KEYS[1], ARGV[1])
+          end
+        end
+        return dropped`, 6, due, owners, heads, data, pending(id), current(repo, pr), id, exceptSha);
+      return Number(removed);
     },
     async isCurrentReview(repo, pr, sha) {
       const value = await redis.get(current(repo, pr));

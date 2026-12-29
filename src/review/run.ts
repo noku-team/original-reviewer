@@ -30,12 +30,12 @@ export type RunDeps = {
   getDiff: (job: ReviewJob, dir: string) => Promise<string>;
   listGuidelines: (job: ReviewJob, dir: string) => Promise<{ path: string; text: string }[]>;
   listIssueBodies: (job: ReviewJob) => Promise<string[]>;
-  fetchGraph: (dir: string) => Promise<{ found: boolean }>;
+  fetchGraph: (dir: string, baseSha?: string) => Promise<{ found: boolean }>;
   pushGraph: (dir: string, remote: string) => Promise<void>;
   runGraphifyUpdate: (dir: string) => Promise<{ ok: boolean; skippedMissing: boolean }>;
   workspace: () => Promise<string>;
   readGraph: (dir: string) => Promise<unknown>;
-  commitGraph: (dir: string) => Promise<void>;
+  commitGraph: (dir: string, baseSha?: string) => Promise<void>;
   cleanup?: ((dir: string) => Promise<void>) | undefined;
 };
 
@@ -97,9 +97,10 @@ async function persistGraph(
   deps: RunDeps,
   dir: string,
   remote: string,
+  baseSha?: string,
 ): Promise<boolean> {
   try {
-    await deps.commitGraph(dir);
+    await deps.commitGraph(dir, baseSha);
     if (!deps.policy) await deps.pushGraph(dir, remote);
     return true;
   } catch {
@@ -124,16 +125,21 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
     return;
   }
 
+  return runReview(job, deps);
+}
+
+async function runReview(lease: ReviewJob, deps: RunDeps, updatedBase?: string): Promise<JobOutcome> {
+  const job = updatedBase ? { ...lease, baseSha: updatedBase } : lease;
   const { policy, host, queue } = deps;
   const { repo, pr, sha, baseSha } = job;
-  const history = `history:${job.installationId}:${repo}:${pr}`;
+  const history = `history:${job.installationId}:${job.repositoryId ?? "-"}:${repo}:${pr}`;
   const pending = `${history}:${sha}:${baseSha}`;
   const started = Date.now();
   const status = async () => {
     if (policy) {
-      if (queue.heartbeat && !await queue.heartbeat(job)) return "off";
-      const result = await checkJob(policy, job, host);
-      if (result !== "current") return result;
+      if (queue.heartbeat && !await queue.heartbeat(lease)) return "off";
+      // Webhook lookups can finish out of order. GitHub is authoritative for the live head.
+      return checkJob(policy, job, host);
     }
     return await queue.isCurrentReview(repo, pr, sha) ? "current" : "stale";
   };
@@ -167,7 +173,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
       if (raw === "done") return "reviewed";
       if (raw) {
         const saved = JSON.parse(openState(pending, raw)) as Publication;
-        await finish({ ...saved, inline: policy.inline });
+        await finish({ ...saved, inline: false });
         return "reviewed";
       }
     }
@@ -189,7 +195,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
       await failCheck(
         deps.host,
         job,
-        "failure",
+        policy ? "neutral" : "failure",
         "Invalid .original-reviewer.yaml",
       );
       return "failed";
@@ -229,7 +235,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
           body: "<!-- reviewer-notice -->\nOriginal is not configured.",
         });
         await guard();
-        await failCheck(deps.host, job, "failure", "Original is not configured.");
+        await failCheck(deps.host, job, policy ? "neutral" : "failure", "Original is not configured.");
         return "failed";
       case "api-key":
       case "bearer":
@@ -242,12 +248,13 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
 
     const bodies = await deps.listIssueBodies(job);
     const marker = bodies.map(parseMarker).find((m) => m !== undefined);
-    const previous = !job.full && marker?.baseSha === baseSha ? marker.sha : undefined;
+    const previousSize = Buffer.byteLength(JSON.stringify(marker?.kept ?? []));
+    const resume = !job.full && previousSize < 50000 && marker?.conversationId;
+    const previous = policy && resume && marker.baseSha === baseSha && marker.sha === await readState(history)
+      ? marker.sha : undefined;
     const analysis = policy ? await reviewDiff(dir, baseSha, sha, config, previous) : undefined;
     const diff = analysis?.diff ?? filterDiff(await deps.getDiff(job, dir), config);
-    const clean = !policy || (analysis?.incremental && previous === await readState(history));
-    const previousSize = Buffer.byteLength(JSON.stringify(marker?.kept ?? []));
-    const mode = !job.full && clean && previousSize < 50000 && marker?.conversationId ? "follow-up" : "first";
+    const mode = resume && (!policy || analysis?.incremental) ? "follow-up" : "first";
     if (!diff.trim() && !job.fromCommand) {
       await guard();
       await failCheck(host, job, "neutral", `Nothing to review. Excluded files: ${analysis?.excluded ?? 0}`);
@@ -256,7 +263,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
     let graphOk = false;
     let graphJson: unknown = {};
     try {
-      const cache = await deps.fetchGraph(dir).catch(() => {
+      const cache = await deps.fetchGraph(dir, baseSha).catch(() => {
         deps.log("graph cache read failed");
         return { found: false };
       });
@@ -311,7 +318,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
       deps.log(`context omitted ${assembled.omitted.join(", ")}`);
     }
     if (analysis?.excluded) placed.summary += `\n\nExcluded files: ${analysis.excluded}.`;
-    const graphPersisted = graphOk && await persistGraph(deps, dir, repo);
+    const graphPersisted = graphOk && await persistGraph(deps, dir, repo, baseSha);
     const data: Publication = {
       repo,
       pr,
@@ -321,7 +328,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
       conversationId: result.conversationId,
       graphPersisted,
       partial: Boolean(analysis?.partial),
-      inline: policy?.inline ?? true,
+      inline: !policy,
     };
     if (policy) await updateState(pending, seal(pending, JSON.stringify(data)), 86400);
     await finish(data);
@@ -329,7 +336,14 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
   } catch (err) {
     const state = await status();
     if (state === "off") return "stale";
-    if (state === "stale") {
+    // Another PR may have landed on beta. Retry once with a fresh workspace under the same lease.
+    if (typeof state === "object" && !updatedBase) {
+      deps.log("beta advanced, retrying against the new base");
+      if (dir) await deps.cleanup?.(dir);
+      dir = undefined;
+      return await runReview(lease, deps, state.changedBase);
+    }
+    if (state !== "current") {
       await host.setCheckRun({
         repo,
         pr,
@@ -365,7 +379,7 @@ export async function runJob(job: Job, deps: RunDeps): Promise<JobOutcome> {
       await host.upsertIssueComment({ repo, pr, body: `<!-- reviewer-notice -->\nReview failed: ${detail}` });
     } finally {
       await guard();
-      await failCheck(host, job, reconnect ? "neutral" : "failure", summary);
+      await failCheck(host, job, policy || reconnect ? "neutral" : "failure", summary);
     }
     return "failed";
   } finally {

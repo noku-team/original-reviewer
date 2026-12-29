@@ -6,18 +6,21 @@
 [![ESLint](https://img.shields.io/badge/ESLint-Airbnb-4B32C3?logo=eslint&logoColor=fff)](https://eslint.org/)
 [![Vitest](https://img.shields.io/badge/tested%20with-Vitest-6E9F18?logo=vitest&logoColor=fff)](https://vitest.dev/)
 
-Original Reviewer is a GitHub App that posts advisory PR reviews. It runs only for an explicitly enabled installation, repository and pair of branches. It binds the first eligible open event to one PR in Redis and rejects events for other PRs. No configuration means no worker, no OAuth connection and no outgoing reviews.
+Original Reviewer posts advisory reviews on open, non-draft pull requests into the exact branch `beta`. The source branch must belong to the same repository. The service is **disabled by default**. One GitHub App installation can serve multiple explicitly authorized repositories.
 
-## Pilot operation
+## Operating the beta reviewer
 
-1. Verify the installation administrator and repository permissions. Check that the reviewer check is optional. Leave inline comments off if repository rules require resolving review threads.
-2. Run the tests with isolated Redis. Deploy with `REVIEWER_ENABLED=false`. Confirm that all old replicas have stopped and the new image is active before connecting Original. Keep old jobs and grants isolated. The new service uses `original-reviewer:v2:` keys.
-3. Set the exact scope below through the deployment configuration. Use the Original subject ID of the verified installation administrator for `REVIEWER_ADMIN_SUB`. A repository contributor cannot set this mapping through PR configuration. If the mapping cannot be verified, keep the service off.
-4. Enable refresh grants for the public PKCE client. Enable the scoped worker, connect once, and open a ready PR from the configured head branch into the configured base. A draft cannot claim the pilot. Verify a review after an hour and a restart. Confirm the credential was renewed in service logs.
+Keep the service disabled until deployment and activation are separately approved. The GitHub App installation may span more repositories than this service is authorized to review. A signed webhook must match the configured installation, the repository's exact full name and numeric ID, both branch repository IDs, and the live PR on GitHub.
+
+1. Run the tests with disposable Redis. Deploy a verified release with `REVIEWER_ENABLED=false`, an empty allowlist and no admin subject. Remove the old pilot fields `REVIEWER_REPOSITORY`, `REVIEWER_REPOSITORY_ID` and `REVIEWER_HEAD` from Helm overrides. Do not reuse the pilot base branch value. Confirm that all old pods stopped.
+2. Before activation, verify that the check is optional on each destination. Obtain the numeric ID with `gh api repos/OWNER/REPO --jq .id`. Set `REVIEWER_REPOSITORIES` in the deployment values file as a comma-separated string such as `example/api:101,example/web:102`. No wildcard, partial name or implicit access is supported. A malformed entry, repeated ID or repeated name disables the entire scope. Use the approved operator's Original subject for `REVIEWER_ADMIN_SUB`. Repository files cannot expand this scope.
+3. When authorized, enable the service, confirm the expected repository count and worker limit, and connect Original once for the installation using a public PKCE client with rotating refresh tokens. With the service off, Connect is unavailable and no consumer or token renewal runs. Always verify the webhook response, since the health probe alone stays green when disabled.
+4. Only `opened`, `synchronize`, `reopened`, `ready_for_review` and base-branch edits into `beta` can start work. Existing PRs need an eligible event. There is no backlog scan. A push to a branch without a qualifying PR event, a mention or a check re-run cannot trigger a review.
 5. For an emergency stop, set the Redis key `original-reviewer:v2:stop:<installation-id>` to `1` without an expiry. In-flight workers recheck it before further model requests and publication. Already submitted requests can still complete. Disable the deployment setting and wait for the worker to stop. Do not roll back to an unscoped worker with valid credentials.
-6. Close the test PR without merging. Check branch tips before removing temporary branches. Keep other repositories disabled pending a separate rollout decision.
 
-The PR binding lasts 30 days. Use fresh branch names for a new pilot. The check identifies the PR and commit through its external ID. On recovery the worker reconciles threads and reviews authored by the App before posting. The graph cache is encrypted, scoped to the installation, repository, PR and base revision and expires after a day. No graph reference is pushed to the repository.
+The beta queue is separate from the single-PR pilot. Each pod runs two consumers by default. Keep one replica for a predictable concurrency limit and size CPU and memory for simultaneous clones and Graphify processes. Redis leases serialize revisions of each PR across pods. Each lease lasts 60 seconds with a heartbeat every 15 seconds. Other PRs continue independently. A crashed worker's unconfirmed job becomes eligible again. The worker reconciles GitHub publications on recovery and deduplicates completed heads for 30 days.
+
+Workers check the live head, target, repository and lease before model calls and publication. A changed head or target discards the old analysis. If another PR advances the base while the head is unchanged, the worker retries once against the new base. A second base change ends that attempt neutrally until another eligible event. Conversation history and encrypted publication plans are separate per installation, repository and PR. The encrypted graph cache additionally includes the base SHA and expires after a day. No graph reference is pushed to the repository.
 
 Monitor worker logs for `review running longer than five minutes` and `reviewer alert consecutive failures`. The latter starts at three failures in one process and resets on a completed review. Connect these log events to the deployment's alerting system. Track `queuedMs`, inference latency, accepted inline counts and summary fallbacks separately. A stopped worker may leave a check open if publication is disabled in flight. Inspect those checks before restarting.
 
@@ -68,11 +71,11 @@ Bun loads `.env` automatically. Fill the values:
 | `REDIS_URL` | yes | queue, encrypted credentials, encrypted publication plans and graph cache |
 | `REVIEWER_ENABLED` | yes | only literal `true` enables processing |
 | `REVIEWER_INSTALLATION` | yes | numeric GitHub App installation ID |
-| `REVIEWER_REPOSITORY_ID` | yes | numeric repository ID for both branches |
-| `REVIEWER_REPOSITORY` | yes | exact owner/name |
-| `REVIEWER_HEAD`, `REVIEWER_BASE` | yes | exact branch names in the same repository |
-| `REVIEWER_ADMIN_SUB` | yes | designated installation administrator's Original subject |
-| `REVIEWER_INLINE` | no | defaults to summary with links. Enable only if conversations are optional |
+| `REVIEWER_REPOSITORIES` | yes | comma-separated allowlist of exact `owner/name:id` pairs, empty by default |
+| `REVIEWER_CONCURRENCY` | no | maximum parallel reviews per pod, integer 1–4, default 2 |
+| `REVIEWER_BASE` | no | only `beta` is supported, including when omitted |
+| `REVIEWER_ADMIN_SUB` | yes | designated operator's Original subject for this installation |
+| `REVIEWER_INLINE` | no | leave false, the hosted service always uses summaries |
 | `REVIEWER_STORAGE_KEY` | recommended | persistent random secret, otherwise derived from the GitHub App private key. Changing it invalidates cached data and requires reconnection |
 
 Never set `GEMINI_API_KEY` or `GOOGLE_API_KEY` on the worker. Graphify must stay AST-only.
@@ -113,7 +116,7 @@ Paste this into the form:
 | --- | --- | --- |
 | Metadata | Read-only | Required by GitHub |
 | Contents | Read | Clone HEAD |
-| Pull requests | Read and write | Reviews and inline comments |
+| Pull requests | Read and write | Advisory pull request reviews |
 | Checks | Read and write | Check run `original-reviewer` |
 | Issues | Read and write | Update the status and marker comments |
 
@@ -183,9 +186,9 @@ Guideline files loaded when present: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cu
 
 ## Advisory mode
 
-Reviews use `COMMENT` and the check reports the technical outcome. Repository settings cannot turn on approval or change requests. Only signed PR events in scope can enqueue reviews. Mentions, check reruns and standalone pushes are disabled during the pilot. The PR body can still opt out with `@original-reviewer ignore`.
+The service posts `COMMENT` with file and line links in the summary, even for blocking findings or when repository YAML requests changes. It never submits approvals, change requests or inline threads. A completed check is successful for a complete analysis or neutral for incomplete coverage, a superseded revision or a technical failure. Technical failures still count towards alerts. The PR body can opt out with `@original-reviewer ignore`.
 
-GitHub inline rejections appear in the summary and only accepted threads count. After a successful review, the next diff starts at its SHA if ancestry and base still match. Large diffs are filtered before reading content and bounded by file count and byte size. Oversized files and incomplete coverage are reported. The default prompt prioritizes reproducible defects and accounts for template escaping.
+After a successful review, the next diff starts at its SHA if ancestry and base still match. Large diffs are filtered before reading content and bounded by file count and byte size. Oversized files and incomplete coverage are reported. The default prompt prioritizes reproducible defects and accounts for template escaping.
 
 Graph context covers nodes from changed files and their direct neighbors. The review reports omitted guidelines or graph data when the message budget is exhausted. An HTTP 413 triggers one retry with a smaller message size and no optional context.
 

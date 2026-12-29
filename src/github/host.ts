@@ -196,13 +196,15 @@ export function githubHost(): GitHost {
         repo: name,
         pull_number: opts.pr,
       });
-      const headRepo = data.head.repo.full_name;
+      // GitHub can omit the source repository after deletion.
+      const source = data.head.repo as typeof data.head.repo | null;
+      const headRepo = source?.full_name;
       return {
         sha: data.head.sha,
         baseSha: data.base.sha,
         ...(headRepo && headRepo !== opts.repo ? { forkRepo: headRepo } : {}),
         state: data.state,
-        headId: Number(data.head.repo.id),
+        headId: Number(source?.id),
         baseId: Number(data.base.repo.id),
         head: data.head.ref,
         base: data.base.ref,

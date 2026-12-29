@@ -6,8 +6,8 @@ import type { ReviewJob } from "../queue.ts";
 const ttl = 86400;
 const limit = 12 * 1024 * 1024;
 
-export function graphCache(job: ReviewJob) {
-  const name = `graph:${job.installationId}:${job.repo}:${job.pr}:${job.baseSha}`;
+export function graphCache(job: ReviewJob, baseSha = job.baseSha) {
+  const name = `graph:${job.installationId}:${job.repositoryId ?? "-"}:${job.repo}:${job.pr}:${baseSha}`;
   async function graphFile(dir: string): Promise<string> {
     const folder = join(dir, "graphify-out");
     await mkdir(folder, { recursive: true });

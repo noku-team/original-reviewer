@@ -105,3 +105,19 @@ it("updates the app's notice without overwriting an unrelated author's marker", 
     expect.objectContaining({ comment_id: 901 }),
   );
 });
+
+it("treats a PR with a deleted source repository as ineligible", async () => {
+  vi.stubEnv("GITHUB_APP_ID", "45");
+  vi.stubEnv("GITHUB_PRIVATE_KEY", "fixture");
+  vi.stubEnv("REVIEWER_INSTALLATION", "11");
+  request.mockResolvedValueOnce({
+    data: {
+      head: { repo: null, ref: "removed", sha: "abc" },
+      base: { repo: { id: 22 }, ref: "beta", sha: "def" },
+      state: "open",
+      draft: false,
+    },
+  });
+  const pr = await githubHost().getPull({ repo: "org/test", pr: 7 });
+  expect(pr.headId).not.toEqual(pr.baseId);
+});

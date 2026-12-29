@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 const policy = {
-  admin: "operator", installation: 1, repo: "org/test", repository: 10, head: "feature", base: "base", inline: true,
+  admin: "operator", installation: 1, repositories: new Map([["org/test", 10]]), concurrency: 2,
 };
 
 function hostedEnv(): void {

@@ -10,21 +10,25 @@ import {
 import { publishReview } from "../src/review/publish.ts";
 import type { GitHost, ReviewComment } from "../src/host.ts";
 
+const config = {
+  REVIEWER_ENABLED: "true",
+  REVIEWER_INSTALLATION: "15",
+  REVIEWER_ADMIN_SUB: "operator",
+  REVIEWER_REPOSITORIES: "org/test:22, org/second:23",
+};
 const policy = {
   admin: "operator",
   installation: 15,
-  repository: 22,
-  head: "pilot/test",
-  base: "pilot/base",
-  repo: "org/test",
-  inline: true,
+  repositories: new Map([["org/test", 22], ["org/second", 23]]),
+  concurrency: 2,
 };
+const repo = "org/test";
 const secret = "secret";
 const live = {
   sha: "abc",
   baseSha: "def",
-  head: policy.head,
-  base: policy.base,
+  head: "feature",
+  base: "beta",
   headId: 22,
   baseId: 22,
   description: "",
@@ -35,8 +39,8 @@ const pull = {
   state: "open",
   number: 2,
   draft: false,
-  head: { ref: policy.head, sha: "abc", repo: { id: 22, full_name: policy.repo } },
-  base: { ref: policy.base, sha: "def", repo: { id: 22, full_name: policy.repo } },
+  head: { ref: "feature", sha: "abc", repo: { id: 22, full_name: repo } },
+  base: { ref: "beta", sha: "def", repo: { id: 22, full_name: repo } },
 };
 function harness(disabled = false) {
   const queue = memoryQueue();
@@ -46,7 +50,7 @@ function harness(disabled = false) {
     const body = JSON.stringify({
       action: "opened",
       installation: { id: 15 },
-      repository: { full_name: policy.repo, id: 22 },
+      repository: { full_name: repo, id: 22 },
       pull_request: pull,
       ...change,
     });
@@ -59,6 +63,7 @@ function harness(disabled = false) {
       },
     });
     expect(res.status).toBe(202);
+    return res.text();
   };
   return { send, queue, app, livePull };
 }
@@ -69,7 +74,20 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-describe("pilot isolation", () => {
+describe("beta policy", () => {
+  it("requires a complete unambiguous allowlist and bounded worker count", () => {
+    expect(policyFromEnv(config)).toEqual(policy);
+    expect(policyFromEnv({ ...config, REVIEWER_CONCURRENCY: "4" })?.concurrency).toBe(4);
+    for (const list of [
+      "", "*", "org/*:12", "org/test", "org/test:0", "org/test:1.5", "org/test:9007199254740992",
+      "org/test:22,other", "org/test:22,org/app:22", "org/test:22,ORG/Test:23", "org/test:22,",
+    ]) expect(policyFromEnv({ ...config, REVIEWER_REPOSITORIES: list })).toBeNull();
+    for (const change of [
+      { REVIEWER_ENABLED: "false" }, { REVIEWER_ADMIN_SUB: "  " }, { REVIEWER_INSTALLATION: "0" },
+      { REVIEWER_REPOSITORY: repo }, { REVIEWER_BASE: "main" }, { REVIEWER_HEAD: "feature" },
+      ...["0", "-1", "2.5", "5", "abc", ""].map((n) => ({ REVIEWER_CONCURRENCY: n })),
+    ]) expect(policyFromEnv({ ...config, ...change })).toBeNull();
+  });
   it("defaults to disabled and denies Connect without scope", async () => {
     expect(policyFromEnv({})).toBeNull();
     expect(policyFromEnv({ REVIEWER_ENABLED: "true" })).toBeNull();
@@ -81,39 +99,67 @@ describe("pilot isolation", () => {
     vi.stubEnv("ORIGINAL_CONNECT_REDIRECT_URI", "https://example.com/connect");
     expect((await app.request("/connect/original?installation_id=15")).status).toBe(403);
   });
-  it("rejects foreign IDs, other refs, draft, closed, commands and unpinned synchronize", async () => {
-    const { send, queue } = harness();
+  it("drops unknown repos, mismatched IDs, other targets, forks and drafts before any GitHub reads", async () => {
+    const { send, queue, livePull } = harness();
     for (const change of [
-      { installation: { id: 88 } }, { repository: { id: 55, full_name: policy.repo } },
-      { action: "synchronize" }, { action: "reopened" },
+      { installation: { id: 88 } }, { repository: { id: 23, full_name: repo } },
+      { repository: { id: 22, full_name: "org/third" } }, { action: "edited" }, { action: "closed" },
       ...[
         { head: { ...pull.head, repo: { id: 7 } } }, { base: { ...pull.base, repo: { id: 7 } } },
-        { head: { ...pull.head, ref: "dev" } }, { base: { ...pull.base, ref: "main" } },
-        { head: { ...pull.head, sha: "old" } }, { draft: true }, { state: "closed" },
+        { head: { ...pull.head, repo: { id: 22, full_name: "fork/test" } } },
+        { head: { ...pull.head, ref: "beta" } }, { head: { ...pull.head, repo: null } },
+        ...["main", "Beta", "beta/test", "reviewer-pilot/base"].map((ref) => ({ base: { ...pull.base, ref } })),
+        { draft: true }, { state: "closed" }, { number: 0 },
       ].map((over) => ({ pull_request: { ...pull, ...over } })),
-    ]) await send(change);
+    ]) expect(await send(change)).toBe("ignored");
     for (const kind of ["issue_comment", "push", "pull_request_review_comment", "check_run"]) await send({}, kind);
+    expect(livePull).not.toHaveBeenCalled();
     expect(await queue.take()).toBeUndefined();
   });
-  it("pins the first PR, deduplicates events, rechecks live state and observes the stop switch", async () => {
+
+  it.each(["opened", "ready_for_review", "reopened", "synchronize", "edited"])(
+    "can discover a PR via %s and deduplicates the same SHA",
+    async (action) => {
+      const { send, queue } = harness();
+      const change = { action, changes: { base: { ref: { from: "main" } } } };
+      expect(await send(change)).toBe("accepted");
+      await send(change);
+      const job = await queue.take();
+      expect(job).toMatchObject({ repo, repositoryId: 22, pr: 2 });
+      if (job) await queue.ack?.(job, "reviewed");
+      expect(await queue.take()).toBeUndefined();
+    },
+  );
+
+  it("accepts multiple PRs and rechecks the live target, repository and stop switch", async () => {
     const { send, queue, livePull } = harness();
     await send();
-    await send({ action: "synchronize" });
     await send({ pull_request: { ...pull, number: 3 } });
     const job = await queue.take() as ReviewJob;
     expect(job.pr).toBe(2);
-    expect(await queue.take()).toBeUndefined();
+    expect(await queue.take()).toMatchObject({ pr: 3 });
     const host = { getPull: livePull } as unknown as GitHost;
     expect(await checkJob(policy, job, host)).toBe("current");
-    livePull.mockResolvedValueOnce({ ...live, base: "main" });
-    expect(await checkJob(policy, job, host)).toBe("stale");
-    livePull.mockResolvedValueOnce({ ...live, draft: true });
-    expect(await checkJob(policy, job, host)).toBe("stale");
-    expect(await checkJob(policy, { ...job, pr: 3 }, host)).toBe("off");
+    for (const change of [
+      { base: "main" }, { sha: "new" }, { draft: true },
+      { headId: 23 }, { baseId: 23 }, { state: "closed" }, { forkRepo: "fork/test" },
+    ]) {
+      livePull.mockResolvedValueOnce({ ...live, ...change });
+      expect(await checkJob(policy, job, host)).toBe("stale");
+      livePull.mockResolvedValueOnce({ ...live, ...change });
+      expect(await send()).toBe("ignored");
+    }
+    livePull.mockResolvedValueOnce({ ...live, baseSha: "changed" });
+    expect(await checkJob(policy, job, host)).toEqual({ changedBase: "changed" });
+    livePull.mockResolvedValueOnce({ ...live, baseSha: "changed" });
+    expect(await send()).toBe("ignored");
+    for (const change of [
+      { repo: "org/third" }, { repositoryId: 23 }, { fromCommand: true }, { installationId: 88 },
+    ]) expect(await checkJob(policy, { ...job, ...change }, host)).toBe("off");
     await updateState("stop:15", "1", 500);
     expect(await active(policy)).toBe(false);
     expect(await checkJob(policy, job, host)).toBe("off");
-    await send();
+    expect(await send()).toBe("ignored");
     expect(await queue.take()).toBeUndefined();
   });
 });
@@ -187,7 +233,7 @@ it.skipIf(!process.env.REDIS_URL)("claims work once and only consumes it after a
   const q = redisQueue(url, key);
   const other = redisQueue(url, key);
   const job: ReviewJob = {
-    kind: "review", installationId: 15, repo: policy.repo, pr: 1, sha: "abc", baseSha: "def", defaultBranch: "main",
+    kind: "review", installationId: 15, repo, pr: 1, sha: "abc", baseSha: "def", defaultBranch: "main",
   };
   await Promise.all([q.enqueue(job), other.enqueue(job)]);
   const taken = await q.take();

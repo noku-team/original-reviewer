@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryQueue, type ReviewJob } from "../src/queue.ts";
 import type { GitHost } from "../src/host.ts";
+import * as github from "../src/github/host.ts";
 import { originalClient } from "../src/original/client.ts";
 import { originalAuthFor, runJob, symbolsFromDiff, type RunDeps } from "../src/review/run.ts";
 import { clearCredentials, saveCredential } from "../src/connect/store.ts";
@@ -83,6 +84,7 @@ function harness(over: Partial<RunDeps> & { authKind?: AuthKind } = {}) {
 
 afterEach(() => {
   clearCredentials();
+  vi.restoreAllMocks();
   delete process.env.ORIGINAL_API_KEY;
   delete process.env.ORIGINAL_CONNECT_AUTHORIZE_URL;
   delete process.env.ORIGINAL_CONNECT_REDIRECT_URI;
@@ -305,4 +307,121 @@ it("closes the check after a missing Git reference and does not call the model",
   await runJob(job(), deps);
   expect(checks.at(-1)?.conclusion).toBe("failure");
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+describe("hosted beta reviews", () => {
+  function beta() {
+    const policy = {
+      admin: "operator", installation: 1, repositories: new Map([["acme/app", 11], ["acme/web", 12]]), concurrency: 2,
+    };
+    const h = harness({ policy, readYaml: async () => "reviews:\n  request_changes_workflow: true\n" });
+    const target = job({ repositoryId: 11 });
+    const live = {
+      sha: target.sha,
+      baseSha: target.baseSha,
+      head: "feature",
+      base: "beta",
+      draft: false,
+      state: "open",
+      headId: 11,
+      baseId: 11,
+      description: "",
+    };
+    h.deps.host.getPull = async () => live;
+    const diff = vi.spyOn(github, "reviewDiff").mockImplementation(async (_dir, _base, _sha, _config, prev) => ({
+      diff: "diff --git a/a.ts b/a.ts\n+++ b/a.ts\n@@ -0,0 +1 @@\n+line\n",
+      excluded: 0,
+      partial: false,
+      incremental: Boolean(prev),
+    }));
+    const publish = vi.spyOn(h.deps.host, "createReview");
+    const inline = vi.spyOn(h.deps.host, "createReviewComment");
+    return { ...h, target, live, diff, publish, inline };
+  }
+
+  it("only comments in a summary, including blocking findings and an out-of-order webhook", async () => {
+    const { target, deps, publish, inline, queue, checks } = beta();
+    await queue.enqueue({ ...target, sha: "late-delivery-of-older-head" });
+    deps.original.review = async () => ({
+      review: {
+        summary: "Issue",
+        findings: [{ severity: "blocking", path: "a.ts", line: 1, side: "RIGHT", text: "bug" }],
+      },
+    });
+    expect(await runJob(target, deps)).toBe("reviewed");
+    expect(publish.mock.calls[0]?.[0].event).toBe("COMMENT");
+    expect(publish.mock.calls[0]?.[0].body).toContain("[a.ts:1]");
+    expect(inline).not.toHaveBeenCalled();
+    expect(checks.at(-1)?.conclusion).toBe("success");
+  });
+
+  it("discards the analysis if the PR is moved away from beta during inference", async () => {
+    const { target, deps, live, publish, comments, checks } = beta();
+    deps.original.review = async () => {
+      live.base = "main";
+      return { review: { summary: "stale", findings: [] } };
+    };
+    expect(await runJob(target, deps)).toBe("stale");
+    expect(publish).not.toHaveBeenCalled();
+    expect(comments).toEqual([]);
+    expect(checks.at(-1)).toMatchObject({ existingOnly: true, conclusion: "neutral" });
+  });
+
+  it("rebuilds the diff for an advanced beta under the same lease and publishes only the new result", async () => {
+    const { target, deps, live, publish, clones, diff } = beta();
+    deps.queue.heartbeat = async (claimed) => claimed === target;
+    deps.original.review = async () => {
+      const current = live.baseSha;
+      live.baseSha = "updated";
+      return { review: { summary: `result on ${current}`, findings: [] } };
+    };
+    expect(await runJob(target, deps)).toBe("reviewed");
+    expect(clones.map((c) => c.baseSha)).toEqual(["base", "updated"]);
+    expect(diff.mock.calls.map((args) => args[1])).toEqual(["base", "updated"]);
+    expect(publish).toHaveBeenCalledOnce();
+    expect(publish.mock.calls[0]?.[0].body).toContain("result on updated");
+  });
+
+  it("bounds retries when beta keeps advancing", async () => {
+    const { target, deps, live, publish, checks, clones } = beta();
+    deps.original.review = async () => {
+      live.baseSha += "x";
+      return { review: { summary: "old", findings: [] } };
+    };
+    expect(await runJob(target, deps)).toBe("stale");
+    expect(clones).toHaveLength(2);
+    expect(publish).not.toHaveBeenCalled();
+    expect(checks.at(-1)?.conclusion).toBe("neutral");
+  });
+
+  it("isolates reviews and conversations for identical SHAs across PRs and repos", async () => {
+    const { deps, target, live, diff, publish, comments } = beta();
+    const seen: (string | undefined)[] = [];
+    deps.original.review = async ({ conversationId }) => {
+      seen.push(conversationId);
+      return { conversationId: `session-${seen.length}`, review: { summary: "ok", findings: [] } };
+    };
+    expect(await runJob(target, deps)).toBe("reviewed");
+    const marker = comments[0] ?? "";
+    deps.listIssueBodies = async () => [marker];
+    expect(await runJob({ ...target, pr: 2 }, deps)).toBe("reviewed");
+    live.headId = 12;
+    live.baseId = 12;
+    expect(await runJob({ ...target, repo: "acme/web", repositoryId: 12 }, deps)).toBe("reviewed");
+    live.headId = 11;
+    live.baseId = 11;
+    live.sha = "next";
+    expect(await runJob({ ...target, sha: live.sha }, deps)).toBe("reviewed");
+    expect(diff.mock.calls.map((args) => args[4])).toEqual([undefined, undefined, undefined, target.sha]);
+    expect(seen).toEqual([undefined, undefined, undefined, "session-1"]);
+    expect(publish).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps a failed job visible to monitoring without a blocking check", async () => {
+    const { deps, target, checks, publish } = beta();
+    deps.original.review = async () => { throw new Error("original 403"); };
+    expect(await runJob(target, deps)).toBe("failed");
+    expect(checks.at(-1)?.conclusion).toBe("neutral");
+    expect(publish).not.toHaveBeenCalled();
+  });
 });
