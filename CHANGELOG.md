@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/noku-team/original-reviewer/compare/v0.1.2...v0.1.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* bound GitHub requests and include relevant graph context on retries ([53cc889](https://github.com/noku-team/original-reviewer/commit/53cc8890add88c8aff245aa0aa4970ecf169ba81))
+* isolate advisory reviews and renew installation credentials ([3693edb](https://github.com/noku-team/original-reviewer/commit/3693edb0e0f945cac413eb8f7d9fe7a92f411bab))
+
 ## [0.1.2](https://github.com/noku-team/original-reviewer/compare/v0.1.1...v0.1.2) (2026-10-08)
 
 
