@@ -6,53 +6,18 @@
 [![ESLint](https://img.shields.io/badge/ESLint-Airbnb-4B32C3?logo=eslint&logoColor=fff)](https://eslint.org/)
 [![Vitest](https://img.shields.io/badge/tested%20with-Vitest-6E9F18?logo=vitest&logoColor=fff)](https://vitest.dev/)
 
-GitHub App for CodeRabbit-shaped pull request review. Inference runs on a public [Original](https://ai.original.land) agent. Context comes from a persistent graphify AST graph stored on `refs/original-reviewer/graph` — not a dump of the whole repo into the prompt.
+Original Reviewer is a GitHub App that posts advisory PR reviews. It runs only for an explicitly enabled installation, repository and pair of branches. It binds the first eligible open event to one PR in Redis and rejects events for other PRs. No configuration means no worker, no OAuth connection and no outgoing reviews.
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Author
-    participant GitHub
-    participant App as Original Reviewer
-    participant Graphify
-    participant Original
+## Pilot operation
 
-    Author->>GitHub: open or push a PR
-    GitHub->>App: POST /github/webhooks
-    Note over App: HMAC check, then enqueue
-    App-->>GitHub: 202 Accepted
-    App->>GitHub: clone HEAD
-    App->>GitHub: fetch graph ref
-    App->>Graphify: graphify update .
-    Note over Graphify: AST only, no LLM
-    Graphify-->>App: graph.json
-    App->>App: assemble skill + diff + slice
-    App->>Original: POST /api/responses/v1/bot
-    Original-->>App: summary + findings
-    App->>GitHub: review + inline comments
-    App->>GitHub: check run original-reviewer
-    App->>GitHub: push graph ref
-    Note over App,GitHub: graph push failure does not fail the review
-```
+1. Verify the installation administrator and repository permissions. Check that the reviewer check is optional. Leave inline comments off if repository rules require resolving review threads.
+2. Run the tests with isolated Redis. Deploy with `REVIEWER_ENABLED=false`. Confirm that all old replicas have stopped and the new image is active before connecting Original. Keep old jobs and grants isolated. The new service uses `original-reviewer:v2:` keys.
+3. Set the exact scope below through the deployment configuration. Use the Original subject ID of the verified installation administrator for `REVIEWER_ADMIN_SUB`. A repository contributor cannot set this mapping through PR configuration. If the mapping cannot be verified, keep the service off.
+4. Enable refresh grants for the public PKCE client. Enable the scoped worker, connect once, and open a ready PR from the configured head branch into the configured base. A draft cannot claim the pilot. Verify a review after an hour and a restart. Confirm the credential was renewed in service logs.
+5. For an emergency stop, set the Redis key `original-reviewer:v2:stop:<installation-id>` to `1` without an expiry. In-flight workers recheck it before further model requests and publication. Already submitted requests can still complete. Disable the deployment setting and wait for the worker to stop. Do not roll back to an unscoped worker with valid credentials.
+6. Close the test PR without merging. Check branch tips before removing temporary branches. Keep other repositories disabled pending a separate rollout decision.
 
-```mermaid
-flowchart LR
-    GH((GitHub))
-    APP[Original Reviewer]
-    GY[graphify]
-    OA((Original))
-
-    GH -->|signed webhook| APP
-    APP -->|clone, review, check, graph ref| GH
-    APP -->|update .| GY
-    GY -->|graph.json| APP
-    APP -->|pr_review JSON| OA
-    OA -->|summary + findings| APP
-```
-
-Same binary for hosted (Original Connect) and self-host (`ORIGINAL_API_KEY`).
-
----
+The PR binding lasts 30 days. Use fresh branch names for a new pilot. The check identifies the PR and commit through its external ID. On recovery the worker reconciles threads and reviews authored by the App before posting. The graph cache is encrypted, scoped to the installation, repository, PR and base revision and expires after a day. No graph reference is pushed to the repository.
 
 ## Install
 
@@ -64,7 +29,7 @@ curl -fsSL https://bun.sh/install | bash
 bun --version   # >= 1.3.0
 ```
 
-Also needed: **Git**, and a **GitHub App**. Optional: **Redis** (hosted / multi-process), **graphify** on `PATH` (AST graph; skipped if missing).
+Also needed: **Git**, and a **GitHub App**. **Redis** is required for the scoped service. Install **graphify** on `PATH` for the AST graph.
 
 ### 2. Clone and install
 
@@ -92,18 +57,27 @@ Bun loads `.env` automatically. Fill the values:
 | `GITHUB_APP_SLUG` | no | mention slug, default `original-reviewer` |
 | `ORIGINAL_API_BASE` | yes | e.g. `https://ai-api.original.land` |
 | `ORIGINAL_BOT_ID` | yes | public reviewer bot id |
-| `ORIGINAL_API_KEY` | self-host | disables `/connect/*` |
+| `ORIGINAL_CONNECT_CLIENT_ID` | hosted | public client with rotating refresh tokens |
+| `ORIGINAL_CONNECT_REDIRECT_URI` | hosted | registered HTTPS callback ending in `/connect/callback` |
 | `ORIGINAL_CONNECT_AUTHORIZE_URL` | hosted | OAuth authorize |
 | `ORIGINAL_CONNECT_TOKEN_URL` | hosted | OAuth token exchange |
 | `ORIGINAL_CONNECT_SCOPE` | hosted | default `openid agent.chat:<bot id>` |
 | `PORT` | no | default `3000` |
-| `REDIS_URL` | no | queue + Connect tokens; memory (lost on restart) if unset |
+| `REDIS_URL` | yes | queue, encrypted credentials, encrypted publication plans and graph cache |
+| `REVIEWER_ENABLED` | yes | only literal `true` enables processing |
+| `REVIEWER_INSTALLATION` | yes | numeric GitHub App installation ID |
+| `REVIEWER_REPOSITORY_ID` | yes | numeric repository ID for both branches |
+| `REVIEWER_REPOSITORY` | yes | exact owner/name |
+| `REVIEWER_HEAD`, `REVIEWER_BASE` | yes | exact branch names in the same repository |
+| `REVIEWER_ADMIN_SUB` | yes | designated installation administrator's Original subject |
+| `REVIEWER_INLINE` | no | defaults to summary with links. Enable only if conversations are optional |
+| `REVIEWER_STORAGE_KEY` | recommended | persistent random secret, otherwise derived from the GitHub App private key. Changing it invalidates cached data and requires reconnection |
 
 Never set `GEMINI_API_KEY` or `GOOGLE_API_KEY` on the worker. Graphify must stay AST-only.
 
 ### 4. GitHub App
 
-Create it under the org (hosted) or your user (self-host):
+Create the App under the organization or an authorized user account.
 
 - Org: [github.com/organizations/noku-team/settings/apps/new](https://github.com/organizations/noku-team/settings/apps/new)
 - User: [github.com/settings/apps/new](https://github.com/settings/apps/new)
@@ -136,14 +110,14 @@ Paste this into the form:
 | Permission | Access | Why |
 | --- | --- | --- |
 | Metadata | Read-only | Required by GitHub |
-| Contents | Read and write | Clone HEAD; push `refs/original-reviewer/graph` |
+| Contents | Read | Clone HEAD |
 | Pull requests | Read and write | Reviews and inline comments |
 | Checks | Read and write | Check run `original-reviewer` |
-| Issues | Read and write | Marker comment and `@original-reviewer` commands |
+| Issues | Read and write | Update the status and marker comments |
 
 Leave **Account** and **Organization** permissions at No access. Do not grant Workflows, Actions, or Merge queues.
 
-**Subscribe to events** (this list): Check run, Issue comment, Pull request, Pull request review comment, Push.
+Subscribe to Pull request events. Other events are ignored by the scoped worker.
 
 Do **not** tick **Installation target** — that fires when an account/org is renamed. `installation` and `installation_repositories` are [sent to every GitHub App by default](https://docs.github.com/webhooks/webhook-events-and-payloads#installation) and do not appear here.
 
@@ -161,7 +135,7 @@ After **Create GitHub App**:
 3. **Generate a private key**, download the `.pem`, paste the full PEM into `GITHUB_PRIVATE_KEY` (quoted, multiline is fine in `.env`).
 4. Confirm the webhook secret matches `.env`.
 5. **Install** the App on a test repository (Repository permissions → Install).
-6. Hosted: GitHub sends you to the Setup URL with `installation_id`; or open `/connect/original?installation_id=<id>`. Self-host: set `ORIGINAL_API_KEY` and skip Connect.
+6. Hosted: GitHub sends you to the Setup URL with `installation_id`; or open `/connect/original?installation_id=<id>`.
 
 ### 5. Run
 
@@ -171,14 +145,13 @@ bun run dev
 
 Listens on `PORT` (default 3000).
 
-- Self-host: set `ORIGINAL_API_KEY`, skip Connect.
-- Hosted: leave the API key empty, open `/connect/original?installation_id=<id>` after installing the App.
+Leave `ORIGINAL_API_KEY` empty on the shared service. Open `/connect/original?installation_id=<id>` after installing the App.
 
 Health copy is at `GET /`.
 
 ### Container
 
-Image is Bun + git + graphify. Inject the same env as `.env.example` (k8s Secret / ConfigMap). Do not bake secrets. Probe `GET /` on `PORT`. Redis is optional but required if you run more than one replica.
+Image is Bun + git + graphify. Inject the same env as `.env.example` (k8s Secret / ConfigMap). Do not bake secrets. Probe `GET /` on `PORT`. Provide Redis even with a single replica. The HTTP probe alone does not confirm that reviews are enabled.
 
 ```bash
 docker build -t original-reviewer .
@@ -206,29 +179,19 @@ Guideline files loaded when present: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cu
 
 ---
 
-## Commands
+## Advisory mode
 
-Mention the App on a PR comment (`GITHUB_APP_SLUG`, default `original-reviewer`):
+Reviews use `COMMENT` and the check reports the technical outcome. Repository settings cannot turn on approval or change requests. Only signed PR events in scope can enqueue reviews. Mentions, check reruns and standalone pushes are disabled during the pilot. The PR body can still opt out with `@original-reviewer ignore`.
 
-| Comment | Effect |
-| --- | --- |
-| `@original-reviewer review` | enqueue a review |
-| `@original-reviewer full review` | full review (ignore conversation id) |
-| `@original-reviewer pause` | stop auto-review |
-| `@original-reviewer resume` | resume auto-review |
-| `@original-reviewer help` | acknowledged, no job |
-| `@original-reviewer ignore` in the PR body | skip auto-review (explicit `review` still runs) |
-
-Re-run the `original-reviewer` check from the Checks UI to enqueue a full review of HEAD.
-
----
+GitHub inline rejections appear in the summary and only accepted threads count. After a successful review, the next diff starts at its SHA if ancestry and base still match. Large diffs are filtered before reading content and bounded by file count and byte size. Oversized files and incomplete coverage are reported. The default prompt prioritizes reproducible defects and accounts for template escaping.
 
 ## Develop
 
 ```bash
 bun install
 bun run lint      # ESLint Airbnb + tsc --noEmit
-bun run test      # Vitest; no GitHub, no Original
+bun run test      # Vitest, simulated GitHub and Original
+# Set REDIS_URL to a disposable local instance to include integration tests.
 bun run dev
 ```
 

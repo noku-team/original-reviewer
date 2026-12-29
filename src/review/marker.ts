@@ -3,12 +3,13 @@ import type { Finding } from "../original/schema.ts";
 export function formatMarker(opts: {
   conversationId: string | undefined;
   sha: string;
+  baseSha?: string | undefined;
   summary: string;
   kept: Finding[];
 }): string {
   const id = opts.conversationId ?? "none";
   return [
-    `<!-- original-review conversation=${id} sha=${opts.sha} -->`,
+    `<!-- original-review conversation=${id} sha=${opts.sha}${opts.baseSha ? ` base=${opts.baseSha}` : ""} -->`,
     "",
     opts.summary,
     "",
@@ -45,12 +46,14 @@ function parseKept(raw: string): Finding[] {
 export function parseMarker(body: string): {
   conversationId: string | undefined;
   sha: string | undefined;
+  baseSha?: string;
   kept: Finding[];
 } | undefined {
   if (!body.startsWith("<!-- original-review")) return undefined;
   const first = body.split("\n", 1)[0] ?? "";
   const conversation = /conversation=(\S+)/.exec(first)?.[1];
   const sha = /sha=([^ >]+)/.exec(first)?.[1];
+  const baseSha = /base=([^ >]+)/.exec(first)?.[1];
   const jsonBlock = /<!-- findings-json\n(.*)\n-->/s.exec(body);
   let kept: Finding[] = [];
   if (jsonBlock?.[1]) {
@@ -63,6 +66,7 @@ export function parseMarker(body: string): {
   return {
     conversationId: conversation && conversation !== "none" ? conversation : undefined,
     sha,
+    ...(baseSha ? { baseSha } : {}),
     kept,
   };
 }

@@ -129,7 +129,7 @@ describe("runJob", () => {
     expect(checks.at(-1)?.conclusion).toBe("neutral");
   });
 
-  it("asks to reconnect Original on 403", async () => {
+  it("distinguishes a forbidden request from an expired token", async () => {
     process.env.ORIGINAL_CONNECT_AUTHORIZE_URL = "https://ai.original.land/oauth/authorize";
     process.env.ORIGINAL_CONNECT_REDIRECT_URI = "https://reviewer.example/connect/callback";
     const fetchMock = vi.fn(async () => new Response("no", { status: 403 }));
@@ -142,8 +142,8 @@ describe("runJob", () => {
     });
     await runJob(job(), deps);
     expect(comments.join("\n")).toMatch(/403/);
-    expect(comments.join("\n")).toMatch(/Reconnect Original/i);
-    expect(checks.at(-1)?.conclusion).toBe("neutral");
+    expect(comments.join("\n")).not.toMatch(/Reconnect Original/i);
+    expect(checks.at(-1)?.conclusion).toBe("failure");
   });
 
   it("pushes the graph to the base repo for a fork PR", async () => {
@@ -249,7 +249,36 @@ describe("originalAuthFor", () => {
     delete process.env.ORIGINAL_API_KEY;
     process.env.ORIGINAL_CONNECT_AUTHORIZE_URL = "https://connect.example";
     expect(await originalAuthFor(1)).toEqual({ kind: "missing-hosted" });
-    await saveCredential(1, "tok");
+    await saveCredential(1, { token: "tok", refresh: "r", expires: Date.now() + 3600000, refreshExpires: Date.now() + 1e8, subject: "" });
     expect(await originalAuthFor(1)).toEqual({ kind: "bearer", token: "tok" });
   });
+});
+
+it("discards a response superseded during inference", async () => {
+  const { deps, checks, queue } = harness();
+  const publish = vi.spyOn(deps.host, "createReview");
+  deps.original.review = async () => {
+    await queue.enqueue(job({ sha: "newer" }));
+    return { review: { summary: "stale", findings: [] } };
+  };
+  await runJob(job(), deps);
+  expect(publish).not.toHaveBeenCalled();
+  expect(checks.at(-1)?.conclusion).toBe("neutral");
+});
+
+it("reports a cache failure in the check without losing the review", async () => {
+  const { deps, checks } = harness({
+    fetchGraph: async () => { throw new Error("unavailable"); },
+    commitGraph: async () => { throw new Error("write failed"); },
+  });
+  await runJob(job(), deps);
+  expect(checks.at(-1)?.output?.summary).toContain("Graph was not persisted.");
+});
+
+it("closes the check after a missing Git reference and does not call the model", async () => {
+  const { deps, checks, fetchMock } = harness();
+  deps.host.clone = async () => { throw new Error("Pull request reference unavailable"); };
+  await runJob(job(), deps);
+  expect(checks.at(-1)?.conclusion).toBe("failure");
+  expect(fetchMock).not.toHaveBeenCalled();
 });

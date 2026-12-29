@@ -25,7 +25,7 @@ const syncPayload = JSON.stringify({
 describe("createApp webhooks", () => {
   it("rejects a bad signature without enqueueing", async () => {
     const queue = memoryQueue();
-    const app = createApp({ queue, webhookSecret: secret, slug: "original-reviewer" });
+    const app = createApp({ localEvents: true, queue, webhookSecret: secret, slug: "original-reviewer" });
     const res = await app.request("/github/webhooks", {
       method: "POST",
       headers: {
@@ -41,7 +41,7 @@ describe("createApp webhooks", () => {
 
   it("accepts a signed pull_request.synchronize and enqueues one review", async () => {
     const queue = memoryQueue();
-    const app = createApp({ queue, webhookSecret: secret, slug: "original-reviewer" });
+    const app = createApp({ localEvents: true, queue, webhookSecret: secret, slug: "original-reviewer" });
     const res = await app.request("/github/webhooks", {
       method: "POST",
       headers: {
@@ -75,12 +75,11 @@ describe("createApp webhooks", () => {
         author_association: "OWNER",
       },
     });
-    const app = createApp({
+    const app = createApp({ localEvents: true,
       queue,
       webhookSecret: secret,
       slug: "original-reviewer",
-      resolvePull: async () => ({ sha: "abc123", baseSha: "def456" }),
-    });
+      resolvePull: async () => ({ sha: "abc123", baseSha: "def456" }) });
     const res = await app.request("/github/webhooks", {
       method: "POST",
       headers: {
@@ -115,12 +114,11 @@ describe("createApp webhooks", () => {
         }],
       },
     });
-    const app = createApp({
+    const app = createApp({ localEvents: true,
       queue,
       webhookSecret: secret,
       slug: "original-reviewer",
-      resolvePull: async () => ({ sha: "abc123", baseSha: "def456" }),
-    });
+      resolvePull: async () => ({ sha: "abc123", baseSha: "def456" }) });
     const res = await app.request("/github/webhooks", {
       method: "POST",
       headers: {
@@ -142,7 +140,7 @@ describe("createApp webhooks", () => {
 
   it("returns 202 for invalid JSON after a valid signature", async () => {
     const queue = memoryQueue();
-    const app = createApp({ queue, webhookSecret: secret, slug: "original-reviewer" });
+    const app = createApp({ localEvents: true, queue, webhookSecret: secret, slug: "original-reviewer" });
     const raw = "{not-json";
     const res = await app.request("/github/webhooks", {
       method: "POST",
@@ -162,7 +160,7 @@ describe("createApp webhooks", () => {
     queue.enqueue = async () => {
       throw new Error("redis down");
     };
-    const app = createApp({ queue, webhookSecret: secret, slug: "original-reviewer" });
+    const app = createApp({ localEvents: true, queue, webhookSecret: secret, slug: "original-reviewer" });
     const res = await app.request("/github/webhooks", {
       method: "POST",
       headers: {
@@ -192,12 +190,11 @@ describe("createApp webhooks", () => {
         author_association: "OWNER",
       },
     });
-    const app = createApp({
+    const app = createApp({ localEvents: true,
       queue,
       webhookSecret: secret,
       slug: "original-reviewer",
-      resolvePull: async () => ({ sha: "abc123", baseSha: "def456" }),
-    });
+      resolvePull: async () => ({ sha: "abc123", baseSha: "def456" }) });
     const res = await app.request("/github/webhooks", {
       method: "POST",
       headers: {

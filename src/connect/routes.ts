@@ -1,8 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { Hono } from "hono";
-import { getCredential, saveCredential, savePkce, takePkce } from "./store.ts";
+import { parseGrant, saveCredential, savePkce, takePkce } from "./store.ts";
 
-export type ConnectOpts = { fetch?: typeof fetch | undefined };
+export type ConnectOpts = {
+  admin?: ((id: number) => Promise<string | undefined>) | undefined;
+  fetch?: typeof fetch | undefined;
+};
 
 function selfHost(): boolean {
   return Boolean(process.env.ORIGINAL_API_KEY);
@@ -23,46 +27,10 @@ export function connectScope(): string {
   return base;
 }
 
-function tokenScope(token: string): string | undefined {
-  const parts = token.split(".");
-  const payloadB64 = parts[1];
-  if (parts.length !== 3 || !payloadB64) return undefined;
-  try {
-    const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString()) as { scope?: unknown };
-    return typeof payload.scope === "string" ? payload.scope : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function mountConnect(app: Hono, opts: ConnectOpts = {}): void {
   const doFetch = opts.fetch ?? fetch;
 
-  app.get("/", async (c) => {
-    const connected = c.req.query("connected");
-    const installationId = connected ? Number(connected) : Number.NaN;
-    if (Number.isInteger(installationId) && await getCredential(installationId)) {
-      const slug = process.env.GITHUB_APP_SLUG ?? "original-reviewer";
-      return c.text(
-        [
-          "Original Reviewer",
-          "",
-          `Original is connected for GitHub installation ${installationId}.`,
-          "You can close this tab.",
-          `Open a pull request, or comment @${slug} review.`,
-        ].join("\n"),
-      );
-    }
-    return c.text(
-      [
-        "Original Reviewer",
-        "",
-        "Install the GitHub App on a repository, then connect an Original account.",
-        "Self-host: set ORIGINAL_API_KEY and skip /connect.",
-        "Hosted: visit /connect/original?installation_id=<id>",
-      ].join("\n"),
-    );
-  });
+  app.get("/", (c) => c.text("Original Reviewer — advisory reviews"));
 
   app.get("/connect/original", async (c) => {
     if (selfHost()) return c.body("not found", 404);
@@ -75,8 +43,12 @@ export function mountConnect(app: Hono, opts: ConnectOpts = {}): void {
     const installationRaw = c.req.query("installation_id") ?? "";
     const installationId = Number(installationRaw);
     if (!installationRaw || !Number.isInteger(installationId)) return c.body("bad request", 400);
+    if (!await opts.admin?.(installationId)) return c.body("installation unavailable", 403);
     const { verifier, challenge } = pkcePair();
     const state = randomBytes(16).toString("base64url");
+    setCookie(c, "__Host-reviewer", state, {
+      httpOnly: true, secure: true, sameSite: "Lax", maxAge: 600, path: "/",
+    });
     await savePkce(state, { installationId, verifier });
     const url = new URL(authorize);
     url.searchParams.set("response_type", "code");
@@ -102,11 +74,17 @@ export function mountConnect(app: Hono, opts: ConnectOpts = {}): void {
     const state = c.req.query("state");
     const code = c.req.query("code");
     if (!code || !state) return c.body("bad request", 400);
+    if (getCookie(c, "__Host-reviewer") !== state) return c.body("invalid session", 403);
+    deleteCookie(c, "__Host-reviewer", { path: "/", secure: true });
     const pkce = await takePkce(state);
     if (!pkce) return c.body("pkce verifier missing", 400);
     const { installationId, verifier } = pkce;
+    const admin = await opts.admin?.(installationId);
+    if (!admin) return c.body("installation unavailable", 403);
     const response = await doFetch(tokenUrl, {
       method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(12000),
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "authorization_code",
@@ -116,20 +94,15 @@ export function mountConnect(app: Hono, opts: ConnectOpts = {}): void {
         code_verifier: verifier,
       }).toString(),
     });
-    const parsed: unknown = await response.json();
-    const token = typeof parsed === "object" && parsed !== null && "access_token" in parsed
-      ? (parsed).access_token
-      : undefined;
-    if (typeof token !== "string") {
-      console.error(`connect token exchange ${response.status}`);
-      return c.body("token exchange failed", 502);
+    if (!response.ok) return c.body("token exchange failed", 502);
+    try {
+      const grant = parseGrant(await response.json(), admin);
+      if (await opts.admin?.(installationId) !== admin) return c.body("installation unavailable", 403);
+      await saveCredential(installationId, grant);
+    } catch {
+      return c.body("Check the installation administrator, OAuth scope and refresh setting", 403);
     }
-    const granted = tokenScope(token);
-    if (!granted?.includes("agent.chat")) {
-      console.error(`connect token missing agent.chat (got ${granted ?? "unknown"}); Original API will 401`);
-    }
-    await saveCredential(installationId, token);
-    console.log(`connect saved installation ${installationId} scope ${granted ?? "unknown"}`);
-    return c.redirect(`https://github.com/settings/installations/${installationId}`, 302);
+    console.log(`connect saved installation ${installationId}`);
+    return c.text("Original connected. You can close this tab.");
   });
 }

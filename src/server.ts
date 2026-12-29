@@ -4,21 +4,26 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
 import { connectScope, mountConnect } from "./connect/routes.ts";
-import { initCredentialStore, isPaused, setPaused } from "./connect/store.ts";
+import { getCredential, initCredentialStore, isPaused, setPaused } from "./connect/store.ts";
 import { loadEnv } from "./env.ts";
-import { commitGraph, fetchGraph, pushGraph } from "./graph/ref.ts";
+import { graphCache } from "./graph/cache.ts";
+import { active, admit, policyFromEnv, type Policy } from "./policy.ts";
+import type { GitHost } from "./host.ts";
 import { runGraphifyUpdate } from "./graph/run.ts";
 import { githubHost, pullDiff } from "./github/host.ts";
 import { originalClient } from "./original/client.ts";
 import { verifyGitHubSignature } from "./github/verify-webhook.ts";
 import { commandAllowed, HELP_TEXT, parseCommand } from "./review/commands.ts";
 import { loadGuidelines } from "./review/guidelines.ts";
-import { originalAuthFor, runJob } from "./review/run.ts";
+import { runJob } from "./review/run.ts";
 import { memoryQueue, redisQueue, type Job, type JobQueue, type ReviewJob } from "./queue.ts";
 
 export type PullRef = { sha: string; baseSha: string; forkRepo?: string | undefined };
 
 export type AppDeps = {
+  policy?: Policy | null;
+  livePull?: GitHost["getPull"];
+  localEvents?: boolean;
   queue: JobQueue;
   webhookSecret: string;
   slug: string;
@@ -48,27 +53,12 @@ const REVIEW_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_
 
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
-  mountConnect(app, { fetch: deps.fetch });
-
-  if (deps.runJob) {
-    const run = deps.runJob;
-    void (async () => {
-      for (; ;) {
-        const job = await deps.queue.take();
-        if (!job) {
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, 50);
-          });
-          continue;
-        }
-        try {
-          await run(job);
-        } catch (err) {
-          console.error("job failed", err instanceof Error ? err.message : "error");
-        }
-      }
-    })();
-  }
+  const { policy } = deps;
+  mountConnect(app, {
+    fetch: deps.fetch,
+    admin: async (id) => (id === policy?.installation && await active(policy) ? policy.admin : undefined),
+  });
+  if (deps.runJob && policy) void consume(deps.queue, deps.runJob);
 
   app.post("/github/webhooks", async (c) => {
     const payload = await c.req.text();
@@ -96,9 +86,16 @@ export function createApp(deps: AppDeps): Hono {
     const repo = repoName(body);
     console.log(`webhook ${event}${action ? ` ${action}` : ""}${repo ? ` ${repo}` : ""}`);
     try {
+      if (policy) {
+        const { livePull } = deps;
+        if (event !== "pull_request" || !livePull || !action || !REVIEW_ACTIONS.has(action)
+          || !await admit(policy, body, (name, pr) => livePull({ repo: name, pr }))) {
+          return c.body("ignored", 202);
+        }
+      } else if (!deps.localEvents) return c.body("disabled", 202);
       await handleEvent(event, body, deps);
-    } catch (err) {
-      console.error("webhook handler failed", err instanceof Error ? err.message : "error");
+    } catch {
+      console.error("webhook handler failed");
       return c.body("handler failed", 500);
     }
     return c.body("accepted", 202);
@@ -180,10 +177,11 @@ async function enqueuePullRequest(
     defaultBranch,
     draft: bool(pr.draft),
     description: str(pr.body) ?? "",
+    receivedAt: Date.now(),
     paused: await isPaused(pauseKey(repo, number)),
   };
   if (headRepo && headRepo !== repo) job.forkRepo = headRepo;
-  await deps.queue.cancelReview(repo, number, sha);
+  if (!deps.policy) await deps.queue.cancelReview(repo, number, sha);
   await deps.queue.enqueue(job);
 }
 
@@ -336,48 +334,91 @@ async function enqueueRerequest(
   await deps.queue.enqueue(job);
 }
 
-export async function openQueue(redisUrl?: string): Promise<JobQueue> {
+export async function openQueue(redisUrl?: string, scope?: string): Promise<JobQueue> {
   const ok = await initCredentialStore(redisUrl);
   if (redisUrl && !ok) throw new Error("REDIS_URL is set but Redis is unreachable");
-  return ok && redisUrl ? redisQueue(redisUrl) : memoryQueue();
+  return ok && redisUrl ? redisQueue(redisUrl, scope) : memoryQueue();
+}
+
+async function consume(queue: JobQueue, run: (job: Job) => Promise<void>): Promise<void> {
+  for (;;) {
+    try {
+      const job = await queue.take();
+      if (!job) {
+        await new Promise<void>((done) => { setTimeout(done, 500); });
+        continue;
+      }
+      const beat = setInterval(() => {
+        void queue.heartbeat?.(job).catch(() => { console.error("lease renewal failed"); });
+      }, 15000);
+      const alarm = setTimeout(() => { console.error("review running longer than five minutes"); }, 300000);
+      try {
+        await run(job);
+        await queue.ack?.(job);
+      } finally {
+        clearInterval(beat);
+        clearTimeout(alarm);
+      }
+    } catch {
+      console.error("worker failed, unconfirmed work will be reclaimed");
+      await new Promise<void>((done) => { setTimeout(done, 2000); });
+    }
+  }
 }
 
 export async function start(): Promise<void> {
   const env = loadEnv();
   if (!env.webhookSecret) throw new Error("GITHUB_WEBHOOK_SECRET is required");
-  const queue = await openQueue(process.env.REDIS_URL);
+  const policy = policyFromEnv();
+  const common = { webhookSecret: env.webhookSecret, slug: env.githubAppSlug };
+  const port = Number(process.env.PORT ?? 3000);
+  if (!policy) {
+    console.log("reviewer disabled, no active scope");
+    listen(createApp({ ...common, policy, queue: memoryQueue() }), port);
+    return;
+  }
+  if (!process.env.REDIS_URL || !process.env.GITHUB_PRIVATE_KEY || !process.env.GITHUB_APP_ID) {
+    throw new Error("Redis and GitHub App credentials required");
+  }
+  if (process.env.ORIGINAL_API_KEY || !env.originalBotId || !env.originalApiBase.startsWith("https://")
+    || !process.env.ORIGINAL_CONNECT_CLIENT_ID || !process.env.ORIGINAL_CONNECT_TOKEN_URL?.startsWith("https://")
+    || !process.env.ORIGINAL_CONNECT_REDIRECT_URI?.startsWith("https://")
+    || !process.env.ORIGINAL_CONNECT_AUTHORIZE_URL?.startsWith("https://")) {
+    throw new Error("Configure installation-scoped Original Connect over HTTPS");
+  }
+  const scope = [policy.installation, policy.repository, policy.head, policy.base].join(":");
+  const queue = await openQueue(process.env.REDIS_URL, scope);
   const host = githubHost();
   const original = originalClient({ baseUrl: env.originalApiBase, botId: env.originalBotId });
-  let skill = "";
-  try {
-    skill = await readFile(new URL("../docs/reviewer/SKILL.md", import.meta.url), "utf8");
-  } catch {
-    skill = "";
-  }
+  const skill = await readFile(new URL("../docs/reviewer/SKILL.md", import.meta.url), "utf8");
+  const maintain = async () => {
+    if (await active(policy)) await getCredential(policy.installation, { maintenance: true, subject: policy.admin });
+  };
+  const refresh = () => { void maintain().catch(() => { console.error("maintenance failed"); }); };
+  refresh();
+  setInterval(refresh, 3600000);
   const app = createApp({
+    ...common,
     queue,
-    webhookSecret: env.webhookSecret,
-    slug: env.githubAppSlug,
-    resolvePull: async (repo, pr) => host.getPull({ repo, pr }),
-    postComment: async (repo, pr, body) => {
-      await host.upsertIssueComment({ repo, pr, body });
-    },
+    policy,
+    livePull: (opts) => host.getPull(opts),
     runJob: async (job) => {
-      const dir = await mkdtemp(join(tmpdir(), "or-"));
+      if (job.kind !== "review") return;
+      const cache = graphCache(job);
       await runJob(job, {
+        policy,
         host,
         queue,
         original,
-        originalAuthFor,
         skill,
+        originalAuthFor: async (id) => {
+          const token = await getCredential(id, { subject: policy.admin });
+          return token ? { kind: "bearer", token } : { kind: "missing-hosted" };
+        },
         slug: env.githubAppSlug,
-        log: (msg) => {
-          console.log(msg);
-        },
-        workspace: () => Promise.resolve(dir),
-        cleanup: async (used) => {
-          await rm(used, { recursive: true, force: true });
-        },
+        log: (msg) => { console.log(msg); },
+        workspace: () => mkdtemp(join(tmpdir(), "or-")),
+        cleanup: async (used) => { await rm(used, { recursive: true, force: true }); },
         readYaml: async (_job, used) => {
           try {
             return await readFile(join(used, ".original-reviewer.yaml"), "utf8");
@@ -387,30 +428,17 @@ export async function start(): Promise<void> {
         },
         getDiff: async (review, used) => pullDiff(used, review.baseSha, review.sha),
         listGuidelines: async (_job, used) => loadGuidelines(used),
-        listIssueBodies: async (reviewJob) => host.listIssueComments({ repo: reviewJob.repo, pr: reviewJob.pr }),
-        fetchGraph,
-        pushGraph: async (used, remote) => {
-          const url = remote.includes("://") ? remote : `https://github.com/${remote}.git`;
-          await pushGraph(used, url);
-        },
+        listIssueBodies: async (review) => host.listIssueComments(review),
+        fetchGraph: (used) => cache.restore(used),
+        pushGraph: () => Promise.reject(new Error("Remote graph writes disabled")),
         runGraphifyUpdate,
-        readGraph: async (used) => {
-          try {
-            return JSON.parse(await readFile(join(used, "graphify-out/graph.json"), "utf8")) as unknown;
-          } catch {
-            return { nodes: [], links: [] };
-          }
-        },
-        commitGraph,
+        readGraph: async (used) => JSON.parse(await readFile(join(used, "graphify-out/graph.json"), "utf8")) as unknown,
+        commitGraph: (used) => cache.save(used),
       });
     },
   });
-  const port = Number(process.env.PORT ?? 3000);
   listen(app, port);
-  const redisUrl = process.env.REDIS_URL;
-  console.log(`queue ${redisUrl ? "redis" : "memory"}`);
-  console.log(`credentials ${redisUrl ? "redis" : "memory (lost on restart)"}`);
-  console.log(process.env.ORIGINAL_API_KEY ? "auth api-key" : `auth connect scope ${connectScope()}`);
+  console.log(`reviewer scoped, connect scope ${connectScope()}`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

@@ -22,6 +22,11 @@ export type GitHost = {
     forkRepo?: string | undefined;
     draft: boolean;
     description: string;
+    state?: string;
+    headId?: number;
+    baseId?: number;
+    head?: string;
+    base?: string;
   }>;
   createReview(opts: {
     repo: string;
@@ -42,7 +47,10 @@ export type GitHost = {
   }): Promise<{ status: number; body: string }>;
   upsertIssueComment(opts: { repo: string; pr: number; body: string }): Promise<void>;
   listIssueComments(opts: { repo: string; pr: number }): Promise<string[]>;
+  published?(repo: string, pr: number, sha: string): Promise<{ review: boolean; threads: Set<string> }>;
   setCheckRun(opts: {
+    pr?: number;
+    existingOnly?: boolean;
     repo: string;
     sha: string;
     status: "queued" | "in_progress" | "completed";

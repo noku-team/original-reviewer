@@ -87,7 +87,9 @@ function header(input: AssembleInput): string {
   const findings = input.previousFindings === undefined
     ? ""
     : `## Previous findings\n\n${JSON.stringify(input.previousFindings)}\n\n`;
-  return `${findings}## Pull request diff\n\n`;
+  const revision = "Only review the new changes. Do not repeat fixed issues. "
+    + "The transport doubles each source brace. Decode each pair once before reviewing syntax.";
+  return `${revision}\n\n${findings}## Pull request diff\n\n`;
 }
 
 function splitUtf8(text: string, limit: number): string[] {
@@ -113,9 +115,12 @@ function splitUtf8(text: string, limit: number): string[] {
 export function assembleContext(input: AssembleInput): AssembleResult {
   const prefix = header(input);
   const continued = "## Pull request diff (continued)\n\n";
-  if (bytes(input.diff) <= input.budget) {
+  if (bytes(prefix + input.diff) <= input.budget) {
     const first = fitExtras(prefix + input.diff, extraChunks(input), input.budget);
     return { messages: [first] };
+  }
+  if (bytes(prefix) > input.budget - 4 || bytes(continued) > input.budget - 4) {
+    throw new Error("Review instructions exceed message budget");
   }
   const firstRoom = Math.max(1, input.budget - bytes(prefix));
   const nextRoom = Math.max(1, input.budget - bytes(continued));

@@ -38,7 +38,7 @@ describe("placeFindings", () => {
     expect(placed.kept).toEqual([finding()]);
     expect(placed.comments).toHaveLength(1);
     expect(placed.comments[0]?.body).toBe("_minor_\n\nlooks off");
-    expect(placed.summary).toContain("Actionable comments posted: 1");
+    expect(placed.summary).toBe("done");
   });
 
   it("uses COMMENT when request-changes is off even for blockers", () => {
@@ -50,21 +50,21 @@ describe("placeFindings", () => {
     expect(placed.event).toBe("COMMENT");
   });
 
-  it("requests changes only for kept blockers when the workflow is on", () => {
+  it("keeps advisory mode even when the repository requests blocking", () => {
     expect(
       placeFindings({
         diff,
         review: review([finding({ severity: "blocking" })]),
         requestChangesWorkflow: true,
       }).event,
-    ).toBe("REQUEST_CHANGES");
+    ).toBe("COMMENT");
     expect(
       placeFindings({
         diff,
         review: review([finding()]),
         requestChangesWorkflow: true,
       }).event,
-    ).toBe("APPROVE");
+    ).toBe("COMMENT");
   });
 
   it("fences suggested fixes as diff blocks", () => {

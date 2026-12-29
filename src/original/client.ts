@@ -5,6 +5,7 @@ export type OriginalAuth = { kind: "api-key"; key: string } | { kind: "bearer"; 
 export type OriginalClient = {
   review(opts: {
     messages: string[];
+    guard?: () => Promise<void>;
     conversationId?: string | undefined;
     auth: OriginalAuth;
     shrink: () => string[] | undefined;
@@ -42,6 +43,7 @@ export function originalClient(opts: {
     message: string,
     auth: OriginalAuth,
     conversationId: string | undefined,
+    guard?: () => Promise<void>,
   ): Promise<{ review: Review; conversationId?: string | undefined; status: number }> {
     let lastStatus = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -50,6 +52,7 @@ export function originalClient(opts: {
           setTimeout(resolve, 100 * 2 ** (attempt - 1));
         });
       }
+      await guard?.();
       const headers: Record<string, string> = {
         "content-type": "application/json",
         ...authHeaders(auth),
@@ -59,6 +62,7 @@ export function originalClient(opts: {
       const timer = setTimeout(() => {
         ac.abort();
       }, timeoutMs);
+      let text: string;
       let response: Response;
       try {
         response = await doFetch(url, {
@@ -66,7 +70,9 @@ export function originalClient(opts: {
           headers,
           body: JSON.stringify(originalRequestBody(message)),
           signal: ac.signal,
+          redirect: "error",
         });
+        text = await response.text();
       } catch {
         lastStatus = 0;
         continue;
@@ -79,12 +85,8 @@ export function originalClient(opts: {
         console.error(`original ${response.status} ${url} attempt=${attempt + 1}`);
         continue;
       }
-      const text = await response.text();
       if (!response.ok) {
-        const snippet = text.replace(/\s+/g, " ").slice(0, 400);
-        console.error(
-          `original ${response.status} ${url} auth=${auth.kind} conv=${conversationId ? "yes" : "no"} bytes=${message.length} ${snippet}`,
-        );
+        console.error(`original ${response.status} auth=${auth.kind} bytes=${Buffer.byteLength(message)}`);
         throw new Error(`original ${response.status}`);
       }
       return {
@@ -106,7 +108,7 @@ export function originalClient(opts: {
         try {
           const reviews: Review[] = [];
           for (const message of messages) {
-            const result = await post(message, input.auth, conversationId);
+            const result = await post(message, input.auth, conversationId, input.guard);
             conversationId = result.conversationId ?? conversationId;
             reviews.push(result.review);
           }

@@ -132,3 +132,34 @@ describe("git HTTP extraHeader", () => {
     }
   });
 });
+
+it("filters paths first, handles a large file and falls back on rewritten history", async () => {
+  const { reviewDiff } = await import("../src/github/host.ts");
+  const { parseReviewerYaml } = await import("../src/config/yaml.ts");
+  const src = await tmp("or-review-src-");
+  await git(src, "init", "-b", "main");
+  await git(src, "config", "user.email", "test@example.com");
+  await git(src, "config", "user.name", "test");
+  await git(src, "commit", "--allow-empty", "-m", "base");
+  const base = (await git(src, "rev-parse", "HEAD")).stdout.trim();
+  await writeFile(join(src, "package-lock.json"), "ignored".repeat(200000));
+  await writeFile(join(src, "large.kt"), "val entry = 1\n".repeat(94000));
+  await git(src, "add", ".");
+  await git(src, "commit", "-m", "first");
+  const first = (await git(src, "rev-parse", "HEAD")).stdout.trim();
+  await writeFile(join(src, "critical.kt"), "fun critical() = false\n");
+  await git(src, "add", ".");
+  await git(src, "commit", "-m", "second");
+  const head = (await git(src, "rev-parse", "HEAD")).stdout.trim();
+  const config = parseReviewerYaml(null);
+  const all = await reviewDiff(src, base, head, config, "0".repeat(40));
+  expect(all.incremental).toBe(false);
+  expect(all.excluded).toBe(1);
+  expect(all.diff).toContain("fun critical");
+  expect(all.diff.length).toBeGreaterThan(1024 * 1024);
+  expect(all.diff).not.toContain("ignored");
+  const delta = await reviewDiff(src, base, head, config, first);
+  expect(delta.incremental).toBe(true);
+  expect(delta.diff).not.toContain("large.kt");
+  expect(delta.diff).toContain("fun critical");
+});

@@ -3,12 +3,14 @@ import { assembleContext } from "../graph/assemble.ts";
 import { loadEnv } from "../env.ts";
 import type { GitHost } from "../host.ts";
 import type { OriginalAuth, OriginalClient } from "../original/client.ts";
-import { getCredential } from "../connect/store.ts";
+import { getCredential, readState, updateState, openState, seal } from "../connect/store.ts";
 import type { Job, JobQueue, ReviewJob } from "../queue.ts";
 import { descriptionIgnoresAutoReview } from "./commands.ts";
 import { parseMarker } from "./marker.ts";
 import { placeFindings } from "./place.ts";
-import { publishReview } from "./publish.ts";
+import { checkJob, type Policy } from "../policy.ts";
+import { reviewDiff } from "../github/host.ts";
+import { publishReview, type Publication } from "./publish.ts";
 
 export type AuthResult =
   | OriginalAuth
@@ -16,6 +18,7 @@ export type AuthResult =
   | { kind: "missing-selfhost" };
 
 export type RunDeps = {
+  policy?: Policy;
   host: GitHost;
   queue: JobQueue;
   original: OriginalClient;
@@ -84,6 +87,7 @@ async function failCheck(
   await host.setCheckRun({
     repo: job.repo,
     sha: job.sha,
+    pr: job.pr,
     status: "completed",
     conclusion,
     output: { title: "original-reviewer", summary: publicError(summary) },
@@ -97,7 +101,7 @@ async function persistGraph(
 ): Promise<boolean> {
   try {
     await deps.commitGraph(dir);
-    await deps.pushGraph(dir, remote);
+    if (!deps.policy) await deps.pushGraph(dir, remote);
     return true;
   } catch {
     deps.log("graph push failed");
@@ -107,6 +111,7 @@ async function persistGraph(
 
 export async function runJob(job: Job, deps: RunDeps): Promise<void> {
   if (job.kind === "index") {
+    if (deps.policy) return;
     deps.log(`index ${job.repo} ${job.sha.slice(0, 7)}`);
     const dir = await deps.workspace();
     try {
@@ -120,31 +125,72 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
     return;
   }
 
-  if (!(await deps.queue.isCurrentReview(job.repo, job.pr, job.sha))) return;
-
-  deps.log(`review ${job.repo}#${job.pr} ${job.sha.slice(0, 7)}`);
-  const dir = await deps.workspace();
+  const { policy, host, queue } = deps;
+  const { repo, pr, sha, baseSha } = job;
+  const history = `history:${job.installationId}:${repo}:${pr}`;
+  const pending = `${history}:${sha}:${baseSha}`;
+  const started = Date.now();
+  const status = async () => {
+    if (policy) {
+      if (queue.heartbeat && !await queue.heartbeat(job)) return "off";
+      const result = await checkJob(policy, job, host);
+      if (result !== "current") return result;
+    }
+    return await queue.isCurrentReview(repo, pr, sha) ? "current" : "stale";
+  };
+  const guard = async () => {
+    if (await status() !== "current") throw new Error("Review superseded");
+  };
+  const finish = async (data: Publication) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await guard();
+        await publishReview({ ...data, host, guard });
+        break;
+      } catch (error) {
+        if (!policy || !host.published || attempt >= 3 || !(error instanceof Error)
+          || error.message === "Review superseded" || error.message.includes("rejected review")) throw error;
+        await new Promise<void>((done) => { setTimeout(done, 1000 * attempt); });
+      }
+    }
+    if (policy) {
+      await updateState(history, sha, 30 * 86400);
+      await updateState(pending, "done", 30 * 86400);
+    }
+    deps.log(`review complete ${repo}#${pr} ${sha.slice(0, 7)} ms=${Date.now() - started}`);
+  };
+  let dir: string | undefined;
   try {
-    await deps.host.clone({
-      repo: job.repo,
-      sha: job.sha,
+    await guard();
+    if (policy) {
+      const raw = await readState(pending);
+      if (raw === "done") return;
+      if (raw) {
+        const saved = JSON.parse(openState(pending, raw)) as Publication;
+        await finish({ ...saved, inline: policy.inline });
+        return;
+      }
+    }
+    deps.log(`review ${repo}#${pr} ${sha.slice(0, 7)} queuedMs=${started - (job.receivedAt ?? started)}`);
+    dir = await deps.workspace();
+    await host.clone({
+      repo,
+      sha,
       dir,
       token: "",
-      pr: job.pr,
-      ...(job.baseSha && job.baseSha !== "unknown" ? { baseSha: job.baseSha } : {}),
+      pr,
+      ...(baseSha && baseSha !== "unknown" ? { baseSha } : {}),
     });
-    await deps.fetchGraph(dir);
-    await deps.runGraphifyUpdate(dir);
-
     let config;
     try {
       config = parseReviewerYaml(await deps.readYaml(job, dir));
-    } catch (err) {
+    } catch {
+      await guard();
       await failCheck(
         deps.host,
         job,
         "failure",
-        err instanceof Error ? err.message : "invalid .original-reviewer.yaml",
+        "Invalid .original-reviewer.yaml",
       );
       return;
     }
@@ -155,20 +201,24 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
       return;
     }
     if (job.paused && !job.fromCommand) {
+      await guard();
       await deps.host.upsertIssueComment({ repo: job.repo, pr: job.pr, body: "paused" });
       return;
     }
 
-    await deps.host.setCheckRun({ repo: job.repo, sha: job.sha, status: "in_progress" });
+    await guard();
+    await host.setCheckRun({ repo, pr, sha, status: "in_progress" });
 
     const auth = await deps.originalAuthFor(job.installationId);
+    await guard();
     switch (auth.kind) {
       case "missing-hosted":
         await deps.host.upsertIssueComment({
           repo: job.repo,
           pr: job.pr,
-          body: "Connect Original to enable reviews.",
+          body: "<!-- reviewer-notice -->\nConnect Original to enable reviews.",
         });
+        await guard();
         await failCheck(deps.host, job, "neutral", "Original is not connected.");
         return;
       case "missing-selfhost":
@@ -176,8 +226,9 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
         await deps.host.upsertIssueComment({
           repo: job.repo,
           pr: job.pr,
-          body: "Original is not configured.",
+          body: "<!-- reviewer-notice -->\nOriginal is not configured.",
         });
+        await guard();
         await failCheck(deps.host, job, "failure", "Original is not configured.");
         return;
       case "api-key":
@@ -191,13 +242,30 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
 
     const bodies = await deps.listIssueBodies(job);
     const marker = bodies.map(parseMarker).find((m) => m !== undefined);
-    const mode = job.full || !marker?.conversationId ? "first" : "follow-up";
-    const diff = filterDiff(await deps.getDiff(job, dir), config);
+    const previous = !job.full && marker?.baseSha === baseSha ? marker.sha : undefined;
+    const analysis = policy ? await reviewDiff(dir, baseSha, sha, config, previous) : undefined;
+    const diff = analysis?.diff ?? filterDiff(await deps.getDiff(job, dir), config);
+    const clean = !policy || (analysis?.incremental && previous === await readState(history));
+    const previousSize = Buffer.byteLength(JSON.stringify(marker?.kept ?? []));
+    const mode = !job.full && clean && previousSize < 50000 && marker?.conversationId ? "follow-up" : "first";
     if (!diff.trim() && !job.fromCommand) {
-      await failCheck(deps.host, job, "success", "nothing to review after path filters");
+      await guard();
+      await failCheck(host, job, "neutral", `Nothing to review. Excluded files: ${analysis?.excluded ?? 0}`);
       return;
     }
-    const graphJson = await deps.readGraph(dir);
+    let graphOk = false;
+    let graphJson: unknown = {};
+    try {
+      const cache = await deps.fetchGraph(dir).catch(() => {
+        deps.log("graph cache read failed");
+        return { found: false };
+      });
+      deps.log(cache.found ? "graph cache hit" : "graph cache miss");
+      graphOk = (await deps.runGraphifyUpdate(dir)).ok;
+      if (graphOk) graphJson = await deps.readGraph(dir);
+    } catch {
+      deps.log("graph unavailable");
+    }
     const changedPaths = [...diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm)]
       .flatMap((m) => (m[1] ? [m[1]] : []));
     const guidelines = [
@@ -212,58 +280,83 @@ export async function runJob(job: Job, deps: RunDeps): Promise<void> {
       changedSymbols: symbolsFromDiff(diff, graphJson),
       budget: loadEnv().messageBudget,
       mode,
-      previousFindings: marker?.kept,
+      previousFindings: mode === "follow-up" ? marker?.kept : undefined,
     } as const;
     const assembled = assembleContext(assembleInput);
 
-    if (!(await deps.queue.isCurrentReview(job.repo, job.pr, job.sha))) {
-      await failCheck(deps.host, job, "neutral", "superseded by a newer SHA");
-      return;
-    }
-
+    await guard();
+    if (policy) await updateState(history, "pending", 30 * 86400);
     deps.log(
-      `original ${auth.kind} ${job.repo}#${job.pr} mode=${mode} msgs=${String(assembled.messages.length)} bytes=${String(assembled.messages.reduce((n, m) => n + m.length, 0))}`,
+      `original ${auth.kind} ${job.repo}#${job.pr} mode=${mode} msgs=${String(assembled.messages.length)} bytes=${String(assembled.messages.reduce((n, m) => n + Buffer.byteLength(m), 0))}`,
     );
+    const inference = Date.now();
     const result = await deps.original.review({
+      guard,
       messages: assembled.messages,
       conversationId: mode === "follow-up" ? marker?.conversationId : undefined,
       auth,
       shrink: () => assembleContext({ ...assembleInput, graphJson: {}, guidelines: [] }).messages,
     });
-    const placed = placeFindings({
-      diff,
-      review: result.review,
-      requestChangesWorkflow: config.requestChangesWorkflow,
-    });
-    const graphPersisted = await persistGraph(deps, dir, job.repo);
-    await publishReview({
-      host: deps.host,
-      repo: job.repo,
-      pr: job.pr,
-      sha: job.sha,
+    await guard();
+    deps.log(`inference complete ms=${Date.now() - inference}`);
+    const placed = placeFindings({ diff, review: result.review, requestChangesWorkflow: false });
+    if (analysis?.excluded) placed.summary += `\n\nExcluded files: ${analysis.excluded}.`;
+    const graphPersisted = graphOk && await persistGraph(deps, dir, repo);
+    const data: Publication = {
+      repo,
+      pr,
+      sha,
+      baseSha,
       placed,
       conversationId: result.conversationId,
       graphPersisted,
-    });
+      partial: Boolean(analysis?.partial),
+      inline: policy?.inline ?? true,
+    };
+    if (policy) await updateState(pending, seal(pending, JSON.stringify(data)), 86400);
+    await finish(data);
   } catch (err) {
-    const summary = publicError(err instanceof Error ? err.message : "review failed");
-    deps.log(summary);
-    const reconnect = /^original 40[13]$/.test(summary) && Boolean(process.env.ORIGINAL_CONNECT_AUTHORIZE_URL);
-    const origin = process.env.ORIGINAL_CONNECT_REDIRECT_URI
-      ? new URL(process.env.ORIGINAL_CONNECT_REDIRECT_URI).origin
-      : undefined;
-    const connectHref = origin
-      ? `${origin}/connect/original?installation_id=${String(job.installationId)}`
-      : `/connect/original?installation_id=${String(job.installationId)}`;
-    await deps.host.upsertIssueComment({
-      repo: job.repo,
-      pr: job.pr,
-      body: reconnect
-        ? `Original rejected the Connect token (${summary}). [Reconnect Original](${connectHref}), then comment \`@${deps.slug} review\`.`
-        : `Review failed: ${summary}`,
-    });
-    await failCheck(deps.host, job, reconnect ? "neutral" : "failure", summary);
+    const state = await status();
+    if (state === "off") return;
+    if (state === "stale") {
+      await host.setCheckRun({
+        repo,
+        pr,
+        sha,
+        existingOnly: true,
+        status: "completed",
+        conclusion: "neutral",
+        output: { title: "original-reviewer", summary: "Superseded by another revision or PR state" },
+      });
+      return;
+    }
+    const reason = err instanceof Error ? err.message : "";
+    const known = /^(original (?:[0-9]{3}|timeout)|GitHub rejected review \([0-9]{3}\))$/;
+    const safe = known.test(reason) || reason === "Pull request reference unavailable";
+    const summary = safe ? reason : "Review failed. Check service logs.";
+    if (!safe) {
+      const kind = err instanceof Error ? err.name : "Unknown";
+      const code = err && typeof err === "object" && "status" in err ? Number(err.status) : 0;
+      deps.log(`review exception kind=${kind} status=${code}`);
+    }
+    deps.log(`review failure ${repo}#${pr} ${summary} ms=${Date.now() - started}`);
+    const reconnect = summary === "original 401" && Boolean(process.env.ORIGINAL_CONNECT_AUTHORIZE_URL);
+    let detail = summary;
+    if (reconnect) {
+      const uri = process.env.ORIGINAL_CONNECT_REDIRECT_URI;
+      const origin = uri ? new URL(uri).origin : "";
+      detail += `. [Reconnect Original](${origin}/connect/original?installation_id=${job.installationId})`;
+    } else if (summary === "original 403") {
+      detail += ". Verify agent permissions and account access.";
+    }
+    try {
+      await guard();
+      await host.upsertIssueComment({ repo, pr, body: `<!-- reviewer-notice -->\nReview failed: ${detail}` });
+    } finally {
+      await guard();
+      await failCheck(host, job, reconnect ? "neutral" : "failure", summary);
+    }
   } finally {
-    await deps.cleanup?.(dir);
+    if (dir) await deps.cleanup?.(dir);
   }
 }

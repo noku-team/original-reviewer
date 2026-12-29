@@ -77,7 +77,7 @@ describe("publishReview", () => {
     expect(reviews[0]?.comments).toBeUndefined();
   });
 
-  it("skips a finding when GitHub rejects the thread with 422", async () => {
+  it("reports the rejected finding in the summary on 422", async () => {
     const { host, reviews, reviewComments } = fake({ commentStatus: 422 });
     await publishReview({
       host,
@@ -88,11 +88,13 @@ describe("publishReview", () => {
       graphPersisted: true,
     });
     expect(reviewComments).toHaveLength(1);
+    expect(reviews[0]?.body).toContain("Actionable comments posted: 0");
+    expect(reviews[0]?.body).toContain("src/a.ts:4");
     expect(reviews).toHaveLength(1);
     expect(reviews[0]?.comments).toBeUndefined();
   });
 
-  it("marks the check success for COMMENT and failure for REQUEST_CHANGES", async () => {
+  it("forces a consultative review regardless of repository configuration", async () => {
     const comment = fake({ reviews: [{ status: 200, body: "{}" }] });
     const result = await publishReview({
       host: comment.host,
@@ -114,8 +116,9 @@ describe("publishReview", () => {
       placed: placed({ event: "REQUEST_CHANGES" }),
       graphPersisted: true,
     });
-    expect(failed.check).toBe("failure");
-    expect(changes.checks.at(-1)?.conclusion).toBe("failure");
+    expect(failed.check).toBe("success");
+    expect(changes.reviews[0]?.event).toBe("COMMENT");
+    expect(changes.checks.at(-1)?.conclusion).toBe("success");
   });
 
   it("notes when the graph was not persisted", async () => {
@@ -130,4 +133,22 @@ describe("publishReview", () => {
     });
     expect(checks.at(-1)?.output?.summary).toContain("Graph was not persisted.");
   });
+});
+
+it("does not advance or report success for a rejected review", async () => {
+  const { host, checks } = fake({ reviews: [{ status: 422, body: "invalid" }] });
+  await expect(publishReview({
+    host, repo: "acme/app", pr: 1, sha: "abc", placed: placed(), graphPersisted: true,
+  })).rejects.toThrow(/422/);
+  expect(checks).toHaveLength(0);
+});
+
+it("uses a linked summary without creating an inline conversation when inline is disabled", async () => {
+  const { host, reviews, reviewComments } = fake();
+  await publishReview({
+    host, repo: "acme/app", pr: 1, sha: "abc", placed: placed(), graphPersisted: true, inline: false,
+  });
+  expect(reviews[0]?.body).toContain("https://github.com/acme/app/blob/abc/src/a.ts#L4");
+  expect(reviews[0]?.body).toContain("Actionable comments posted: 0");
+  expect(reviewComments).toHaveLength(0);
 });

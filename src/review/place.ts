@@ -5,6 +5,7 @@ export type Placed = {
   summary: string;
   comments: { path: string; line: number; side: "LEFT" | "RIGHT"; body: string }[];
   kept: Finding[];
+  unplaced?: string[];
 };
 
 type Anchor = { path: string; line: number; side: "LEFT" | "RIGHT" };
@@ -68,9 +69,12 @@ export function placeFindings(opts: {
   const anchors = anchorsFromDiff(opts.diff);
   const comments: Placed["comments"] = [];
   const kept: Finding[] = [];
-  let blocking = false;
+  const unplaced: string[] = [];
   for (const finding of opts.review.findings) {
-    if (!anchors.has(anchorKey(finding))) continue;
+    if (!anchors.has(anchorKey(finding))) {
+      unplaced.push(`${finding.path}:${finding.line} — ${commentBody(finding)}`);
+      continue;
+    }
     comments.push({
       path: finding.path,
       line: finding.line,
@@ -78,14 +82,6 @@ export function placeFindings(opts: {
       body: commentBody(finding),
     });
     kept.push(finding);
-    if (finding.severity === "blocking") blocking = true;
   }
-  let event: Placed["event"] = "COMMENT";
-  if (opts.requestChangesWorkflow) event = blocking ? "REQUEST_CHANGES" : "APPROVE";
-  return {
-    event,
-    summary: `${opts.review.summary}\n\nActionable comments posted: ${comments.length}`,
-    comments,
-    kept,
-  };
+  return { event: "COMMENT", summary: opts.review.summary, unplaced, comments, kept };
 }

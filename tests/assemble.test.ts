@@ -66,3 +66,11 @@ describe("assembleContext", () => {
     expect(messages[0]).toContain("old");
   });
 });
+
+it("includes the UTF-8 header in each message budget", () => {
+  const { messages } = assembleContext({
+    ...base, skill: "é".repeat(6000), diff: "📍".repeat(99750), budget: 400000, mode: "first",
+  });
+  expect(messages.length).toBeGreaterThan(1);
+  expect(messages.every((m) => Buffer.byteLength(m) <= 400000 && !m.includes("�"))).toBe(true);
+});
